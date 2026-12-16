@@ -1,22 +1,24 @@
 ---
 name: est-github-skill
-description: 使用已验证的优先级访问 GitHub，适用于 GitHub 仓库克隆、远程分支检查、普通推送及推送后验证，尤其适用于本机原生 Git HTTPS 连接失败时。
+description: 访问 GitHub：克隆、查询远程分支、快进推送并核验 SHA；诊断本地打包失败或断线，按需在独立临时仓库保留原提交，或另行确认网页发布。
 ---
 
 # EstGithubSkill
 
-先确认仓库、目标路径或目标分支。Windows 上优先使用本技能自带的 Dulwich + Paramiko 脚本。克隆可直接执行，推送须完成下方逐次确认。
+先确认仓库、目标路径或目标分支。Windows 上克隆、查询远端和推送已有提交时，优先使用本技能自带的 Dulwich + Paramiko 脚本。克隆可直接执行；推送或改走网页发布时，按对应流程先确认。
 
-## 本机工具优先表
+## 选择执行方式
 
-| 优先级 | 方式 | 本机结果（2026-11-24） | 何时使用 |
-| --- | --- | --- | --- |
-| 1 | Python Dulwich + Paramiko，SSH 443 | 已通过主机指纹校验和身份认证，读取并克隆测试用空仓库 | 直接开始。推送使用同一传输，GitHub 实际推送待验证 |
-| 2 | 原生 Git + OpenSSH | 本机已有 GitHub SSH 443 配置，原生客户端路径待验证 | Python 依赖不可用时才尝试，先用 `git ls-remote` |
-| 3 | Python HTTPS | 访问测试仓库时返回 HTTP 401 | 有已授权的 HTTPS 凭据时尝试 |
-| 4 | 原生 Git HTTPS / GitHub 代理 | 原生直连连接失败，代理隧道返回 405 | 网络或代理配置变化后再测 |
+| 场景 | 处理方式 |
+| --- | --- |
+| 常规克隆、查询、推送 | 优先使用 Dulwich + Paramiko（SSH 443）。读取成功不代表有写权限。 |
+| Dulwich 无法读取本地 Git 对象，原生 Git 能正常读取 | 先做完整性检查，符合条件时按下文「隔离推送」执行。切换网络协议不会修复本地打包问题。 |
+| Python 依赖不可用或密钥需要交互式口令 | 使用原生 Git + OpenSSH，先用 `git ls-remote` 检查读取权限。仅在已有授权凭据时考虑 HTTPS。 |
+| 只需发布指定文件，允许生成新提交 | 另行确认后按下文「网页发布」执行，不能作为原提交推送成功的依据。 |
 
-SSH 握手短暂中断时，同一路径最多重试两次。认证失败检查当前 SSH 身份，仓库访问被拒检查仓库权限。主机指纹不匹配时停止，查阅 [GitHub 官方指纹](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints)。推送结果不确定时先验证远程 SHA，再决定是否需要继续。凭据只在本机使用，输出中避免记录密钥、令牌和认证头。
+本机验证（2026-12-16）：已通过独立临时仓库和 SSH 443 推送原提交并读回相同 SHA；同次原生 OpenSSH 连接被拒绝。不同环境以当次检查为准。
+
+凭据只在本机使用。不要输出私钥、令牌、认证头或含凭据的 URL，不修改终端安全策略。
 
 ## 准备并运行
 
@@ -89,12 +91,63 @@ Host github.com
 
 ## 推送与验证
 
-1. 读取本地 `origin` 的实际推送地址、目标分支、待推送完整 SHA 和远程当前 SHA。脚本推送同名本地分支的已提交内容。
-2. 每次推送前都向用户列出仓库、分支和待推送 SHA，等待用户再次明确确认。用户先前提出推送请求时也执行这一步。目标或提交变化时重新确认。
-3. 仅执行普通推送。分支不满足快进条件时停止。收到成功结果后，以远程分支的实际 SHA 等于确认 SHA 为完成条件。
+1. 核对 `origin` 的实际推送地址、同名本地分支、待推送的完整 SHA 和远程当前 SHA。只推送已提交内容；远程已指向目标 SHA 时直接报告一致，不重复写入。
+2. **每次推送前**，列出仓库、分支、完整 SHA 和执行方式，等待用户再次明确确认。用户先前提出推送请求时也执行这一步。改用隔离模式、重试写入、目标或提交发生变化时，重新确认。
+3. 只执行普通快进推送或已确认的新建分支。脚本在发送前检查来源、快进关系及待发对象；预检期间分支变化时停止。不要通过强制推送、重建提交或更换目标来消除错误。
+4. 以远程同名分支实际 SHA 等于确认 SHA 为完成条件。中断后先核实结果，不能把命令退出或连接成功当作推送成功。
 
 ```powershell
-python $estScript --key $estKey --repo $estRepo verify --branch main
-# 用户确认之后执行
-python $estScript --key $estKey --repo $estRepo push --worktree 'E:\Github\REPO' --branch main --confirm-sha '<完整的已确认 SHA>'
+$estWorktree = 'E:\Github\REPO'
+$estBranch = git -C $estWorktree branch --show-current
+if ($LASTEXITCODE -ne 0 -or !$estBranch) { throw 'Select a local branch first' }
+$estSha = git -C $estWorktree rev-parse --verify "refs/heads/$estBranch"
+if ($LASTEXITCODE -ne 0) { throw 'Resolve the local branch first' }
+python $estScript --key $estKey --repo $estRepo verify --branch $estBranch
+if ($LASTEXITCODE -ne 0) { throw 'Verify the remote branch first' }
 ```
+
+核对并确认上述目标和 `$estSha` 后，常规模式执行：
+
+```powershell
+python $estScript --key $estKey --repo $estRepo push --worktree $estWorktree --branch $estBranch --confirm-sha $estSha
+```
+
+### 隔离推送
+
+适用于 Dulwich 读取本地对象失败（例如 `Not a known type 7`），但本机 Git 能正常读取同一提交的情况。先用 `git -C $estWorktree fsck --no-dangling --no-reflogs $estSha` 检查对象。对象缺失或损坏、无读取授权、源仓库不明时停止。不要对认证、网络或写权限问题使用此模式。
+
+`--isolated` 需要支持 `--no-lazy-fetch` 的本机 Git。脚本把已确认提交可达的历史导入独立临时对象库，逐个核对对象 ID，保持原提交和父提交不变。不会复制工作区、暂存区和源仓库配置。大仓库需预留历史对象所需的临时空间。正常结束及异常退出时清理临时库；清理失败须说明残留位置。
+
+完成同一套推送确认后，用以下命令**替代**常规推送，不要连续执行两条推送命令：
+
+```powershell
+python $estScript --key $estKey --repo $estRepo push --worktree $estWorktree --branch $estBranch --confirm-sha $estSha --isolated
+```
+
+### 异常处理
+
+| 现象 | 处理方式 |
+| --- | --- |
+| SSH 主机指纹不匹配 | 立即停止，查阅 [GitHub 官方指纹](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints)，不要关闭校验。 |
+| 认证失败或仓库拒绝写入 | 分别核对 SSH 身份、公钥登记、仓库权限及分支保护规则。 |
+| 非快进、分支或 SHA 变化 | 停止并说明差异，获取远程变更后重新确认范围。 |
+| 只读查询遇到短暂断线 | 同一路径最多重试两次。不要将只读重试规则用于推送。 |
+| 发送中断或结果未知 | 脚本优先只读复查。若复查也失败，单独执行 `verify`；SHA 一致则结束，不一致或无法确认时停止，不自动重推。 |
+
+### 离线测试
+
+在技能目录中，使用已配置上述依赖的 Python 执行 `python -B -m unittest discover -s tests -v`。测试使用临时仓库和模拟远程，不连接 GitHub，不读取私钥。离线通过不代表具备远程写权限。
+
+## 网页发布
+
+此流程将文件提交到 GitHub 上的新分支，**会生成新提交 SHA，不会上传已有本地提交或保留其历史**。发布前列出目标仓库和可见性、基准分支及 SHA、拟创建的分支、要发布的文件及其差异；说明 SHA 会变化，等待用户确认。只提交已确认可上传的文件，不附带其他工作区内容。
+
+1. 在 GitHub 登录有仓库写权限的账号，切到已确认的基准分支（通常是 `main`）。先核对基准 SHA 和目标分支是否已存在；基准 SHA 有变化、目标分支已存在或权限不足时，停止并重新确认。
+2. 新增文件时，从仓库根目录选择 **Add file → Create new file**，填写仓库相对路径；更新文件时，打开目标文件并选择 **Edit this file**。输入已确认的内容并检查差异。
+3. 选择 **Commit changes… → Create a new branch for this commit**，使用已确认的分支名，不直接提交到基准分支。完成后打开新分支，核对父提交、文件差异和新提交 SHA。需要创建 PR 时另行确认。
+
+[GitHub 官方：创建文件](https://docs.github.com/en/repositories/working-with-files/managing-files/creating-new-files)
+
+### REST API 备选
+
+需要自动化且已有授权凭据时，按同一发布确认流程执行。细粒度令牌需要目标仓库的 `Contents: write` 权限；从本地安全配置读取凭据，不在对话或日志中展示。先用 [Git references API](https://docs.github.com/en/rest/git/refs#create-a-reference) 从确认的基准 SHA 创建目标分支，再用 [Contents API](https://docs.github.com/en/rest/repos/contents#create-or-update-file-contents) 提交文件，明确指定 `branch`；更新文件时同时提供该分支上的现有文件 blob SHA。写入后读取远端分支和文件差异，核对新提交 SHA。公开 API 可达不代表具备写入权限。
