@@ -1,70 +1,55 @@
-"""从标准输入接收一条脱敏观察，发布为不可覆盖的待审核 JSON 文件。"""
+"""从标准输入接收一轮已脱敏的观察；成功时静默，不读取其他观察。"""
 
 from __future__ import annotations
 
 import json
-import os
 import sys
-import tempfile
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-
-TYPES = {"new", "support", "supplement", "conflict", "negation"}
-REQUIRED = {"agent", "category", "type", "context", "observation", "hypothesis", "source"}
-OPTIONAL = {"alternative", "related_rule"}
-
-
-def observation_dir() -> Path:
-    """创建或复用当前用户的缓存目录；不同进程可以同时初始化。"""
-    root = Path.home() / ".aicode" / "observations"
-    for name in ("pending", "reviewed"):
-        (root / name).mkdir(mode=0o700, parents=True, exist_ok=True)
-    return root
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from database import ERRORS, connection, utc
+from state import is_enabled
 
 
-def validate(data: dict) -> None:
-    """检查单条观察的字段和摘要长度；语义脱敏由采集者在传入前完成。"""
-    if not isinstance(data, dict) or not REQUIRED <= data.keys() <= REQUIRED | OPTIONAL:
-        raise ValueError("观察字段不完整或包含额外字段")
-    categories = data["category"]
-    if not isinstance(categories, list) or not categories:
-        raise ValueError("观察维度必须为非空列表")
-    texts = [data[key] for key in REQUIRED - {"category"}]
-    texts.extend(data[key] for key in OPTIONAL if data.get(key) is not None)
-    for text in [*categories, *texts]:
-        if not isinstance(text, str) or not text.strip() or len(text) > 500 or "\n" in text or "\r" in text:
-            raise ValueError("只接收非空的单行短摘要")
-    if data["type"] not in TYPES:
-        raise ValueError("未知观察类型")
+def validate(data: dict) -> dict:
+    """核对输入结构；脱敏由观察者在调用前完成。未知元数据留空，不推算轮次。"""
+    allowed = {"agent", "session_id", "turn", "observed_at", "content"}
+    if not isinstance(data, dict) or not {"agent", "content"} <= data.keys() <= allowed:
+        raise ValueError("字段不符")
+    fields = {key: data.get(key) for key in allowed}
+    for key in ("agent", "session_id", "content"):
+        value = fields[key]
+        if key == "session_id" and value is None:
+            continue
+        if not isinstance(value, str) or not value.strip() or "\x00" in value:
+            raise ValueError("无效文本")
+        if key != "content" and ("\n" in value or "\r" in value):
+            raise ValueError("元数据应为单行")
+    turn = fields["turn"]
+    if turn is not None and (type(turn) is not int or not 1 <= turn < 2**63):
+        raise ValueError("轮次须为正整数")
+    if fields["observed_at"] is not None:
+        fields["observed_at"] = utc(fields["observed_at"])
+    return fields
 
 
-def publish(path: Path, data: dict) -> None:
-    """在目标目录完整写入 data 后，原子创建 path；同名时失败，绝不替换原文件。"""
-    stream = tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False)
-    temporary = Path(stream.name)
-    try:
-        with stream:
-            stream.write((json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
-        # 硬链接不会像 POSIX rename 那样覆盖已有目标，审核者之间也不必共享锁。
-        os.link(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def record(data: dict) -> Path:
-    """验证一条已脱敏的观察，补充 UTC 时间并返回新记录的路径。"""
-    validate(data)
-    now = datetime.now(timezone.utc)
-    path = observation_dir() / "pending" / f"{now:%Y%m%d-%H%M%S}-{uuid.uuid4().hex}.json"
-    publish(path, {"timestamp": now.isoformat(), **data})
-    return path
+def record(data: dict) -> None:
+    """将一次交互的完整摘要追加为一行，写入时间由脚本生成。"""
+    # 关闭时连缓存目录也不创建；排队等待 SQLite 写锁时其他会话可能已关闭观察。
+    if not is_enabled():
+        return
+    fields = validate(data)
+    with connection(write=True, create=True) as db:
+        if not is_enabled():
+            return
+        fields["created_at"] = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        db.execute("""INSERT INTO observations (agent, session_id, turn, observed_at, created_at, content)
+                      VALUES (:agent, :session_id, :turn, :observed_at, :created_at, :content)""", fields)
 
 
 if __name__ == "__main__":
     try:
         record(json.loads(sys.stdin.buffer.read().decode("utf-8")))
-    except (OSError, RuntimeError, ValueError, TypeError):
-        # 不在错误日志中回显输入、用户名或其他个人信息。
-        sys.exit("Observation not saved: check input and local storage.")
+    except ERRORS:
+        sys.exit("观察未保存，请检查输入和本地数据库。")
