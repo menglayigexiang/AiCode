@@ -208,7 +208,7 @@ def native_git(worktree: Path, *arguments: str) -> list[str]:
 
 def check_source(repo, remote: str, args, approved: bytes) -> None:
     """核对原仓库的 origin 与 args.branch，不能用临时仓库代替对源分支的检查。"""
-    if args.isolated:
+    if args.isolated or args.in_memory:
         def read_git(*arguments):
             """只读取命令结果，不将可能含有凭据的地址或错误输出写入日志。"""
             return subprocess.check_output(
@@ -261,15 +261,22 @@ def import_history(repo, worktree: Path, approved: bytes) -> None:
 
 @contextmanager
 def push_repository(remote: str, args, approved: bytes):
-    """打开已核对的源仓库；仅在显式指定 --isolated 时建立并自动清理独立对象库。"""
-    if not args.isolated:
+    """按用户选择从源仓库、内存或临时目录打包，所有模式都核对源分支。"""
+    if not (args.isolated or args.in_memory):
         with git.repo.Repo(str(args.worktree.resolve())) as repo:
             check_source(repo, remote, args, approved)
             yield repo
         return
 
     check_source(None, remote, args, approved)
-    temporary = tempfile.TemporaryDirectory(prefix="est-git-")
+    # 小仓库可直接用内存保存已校验的历史，避免再次从磁盘读取松散对象。
+    if args.in_memory:
+        repo = git.repo.MemoryRepo()
+        import_history(repo, args.worktree, approved)
+        yield repo
+        return
+
+    temporary = tempfile.TemporaryDirectory(prefix="git-solutions-")
     try:
         with git.repo.Repo.init_bare(temporary.name) as repo:
             import_history(repo, args.worktree, approved)
@@ -380,9 +387,14 @@ def main():
     push_parser.add_argument("--worktree", type=Path, required=True)
     push_parser.add_argument("--branch", type=branch_ref, required=True)
     push_parser.add_argument("--confirm-sha", required=True)
-    push_parser.add_argument(
+    storage = push_parser.add_mutually_exclusive_group()
+    storage.add_argument(
         "--isolated", action="store_true",
         help="使用本机 Git 只读导入已确认提交及其历史到临时仓库，保留原始 SHA。",
+    )
+    storage.add_argument(
+        "--in-memory", action="store_true",
+        help="用本机 Git 将已确认提交的可达历史导入内存后打包，仅适合小仓库。",
     )
     args = parser.parse_args()
     if args.command == "push" and not re.fullmatch(r"[a-fA-F0-9]{40}", args.confirm_sha):

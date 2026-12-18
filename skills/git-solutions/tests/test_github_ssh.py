@@ -1,4 +1,4 @@
-"""EstGithubSkill 离线测试：只使用临时仓库和模拟远程，不读取 SSH 私钥。"""
+"""git-solutions 离线测试：只使用临时仓库和模拟远程，不读取 SSH 私钥。"""
 
 from __future__ import annotations
 
@@ -85,7 +85,7 @@ class PushTests(unittest.TestCase):
             self.head = make_commit(repo, b"new", self.base)
             repo.refs[BRANCH] = self.head
         self.args = SimpleNamespace(
-            worktree=self.path, branch=BRANCH, confirm_sha=self.head.decode(), isolated=False,
+            worktree=self.path, branch=BRANCH, confirm_sha=self.head.decode(), isolated=False, in_memory=False,
         )
         self.client = OfflineRemote(self.base)
         self.output = io.StringIO()
@@ -102,7 +102,16 @@ class PushTests(unittest.TestCase):
         self.assertEqual(len(self.client.objects), 3)
         self.assertIn(f"PUSH_VERIFIED {BRANCH.decode()} {self.head.decode()}", self.output.getvalue())
 
+    @unittest.skipUnless(shutil.which("git"), "需要本机 Git 才能测试内存导入")
+    def test_memory_pack_round_trip(self):
+        """用真实的本地接收端验证内存打包后的完整历史。"""
+        self.args.in_memory = True
+        self.check_pack_round_trip()
+
     def test_real_pack_round_trip_between_local_repositories(self):
+        self.check_pack_round_trip()
+
+    def check_pack_round_trip(self):
         """用本地传输实际打包并解包，检查接收端的父提交和文件内容。"""
         target = self.path / "destination.git"
         with git.repo.Repo.init_bare(target, mkdir=True):
@@ -283,14 +292,25 @@ class PushTests(unittest.TestCase):
         (source / "extra.txt").write_bytes(b"untracked")
         before = native("status", "--porcelain")
         self.args.worktree = source
-        self.args.isolated = True
         self.args.confirm_sha = head.decode()
-        self.client = OfflineRemote(base)
-        self.push()
-        self.assertEqual(self.client.refs[BRANCH], head)
-        expected = native("rev-list", "--objects", "--no-object-names", "HEAD~1..HEAD")
-        self.assertCountEqual(self.client.objects, expected.decode().splitlines())
-        self.assertEqual(native("status", "--porcelain"), before)
+        for memory, previous in [(False, base), (True, base), (True, None)]:
+            with self.subTest(memory=memory, previous=previous):
+                self.args.isolated = not memory
+                self.args.in_memory = memory
+                self.client = OfflineRemote(previous)
+                self.push()
+                self.assertEqual(self.client.refs[BRANCH], head)
+                revision = "HEAD~1..HEAD" if previous else "HEAD"
+                expected = native("rev-list", "--objects", "--no-object-names", revision)
+                self.assertCountEqual(self.client.objects, expected.decode().splitlines())
+                self.assertEqual(native("status", "--porcelain"), before)
+
+        # 即使目标对象在内存中，仍须复核真实源分支。
+        self.args.confirm_sha = base.decode()
+        self.client = OfflineRemote(None)
+        with self.assertRaisesRegex(SystemExit, "本地分支"):
+            self.push()
+        self.assertEqual(self.client.sends, 0)
 
 
 if __name__ == "__main__":
