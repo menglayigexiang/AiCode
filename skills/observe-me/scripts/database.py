@@ -13,7 +13,16 @@ from pathlib import Path
 from typing import Iterator
 
 
-VERSION = 1
+VERSION = 2
+# 旧摘要的新增列均为 NULL。只在首次采集写事务中扩展，查询、清理不触发升级。
+CHAT_COLUMNS = {
+    "role": "TEXT CHECK (role IN ('user', 'assistant'))",
+    "prompt_id": "TEXT",
+    "turn_id": "TEXT",
+    "message_id": "TEXT",
+    "batch_index": "INTEGER",
+    "final": "INTEGER CHECK (final IN (0, 1))",
+}
 SCHEMA = (
     """CREATE TABLE observations (
         id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -68,7 +77,12 @@ def utc(value: str) -> str:
 
 def fingerprint(row: sqlite3.Row) -> str:
     """标记本次展示的整条证据；重建缓存后仅凭自增编号无法识别原件。"""
-    canonical = json.dumps(dict(row), sort_keys=True, ensure_ascii=False).encode("utf-8")
+    fields = dict(row)
+    if fields.get("role") is None:
+        # 升级不能使已经展示给用户的旧摘要校验值失效。
+        for key in CHAT_COLUMNS:
+            fields.pop(key, None)
+    canonical = json.dumps(fields, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
 
 
@@ -104,8 +118,16 @@ def connection(*, write: bool = False, create: bool = False) -> Iterator[sqlite3
         if version == 0 and create and not db.execute("SELECT 1 FROM sqlite_master").fetchone():
             for statement in SCHEMA:
                 db.execute(statement)
+            version = 1
+        if version == 1 and create:
+            for name, definition in CHAT_COLUMNS.items():
+                db.execute(f"ALTER TABLE observations ADD COLUMN {name} {definition}")
+            db.execute("""CREATE UNIQUE INDEX user_prompt ON observations(agent, session_id, prompt_id)
+                          WHERE role = 'user' AND prompt_id IS NOT NULL""")
+            db.execute("""CREATE UNIQUE INDEX assistant_message ON observations(agent, session_id, message_id)
+                          WHERE role = 'assistant' AND message_id IS NOT NULL""")
             db.execute(f"PRAGMA user_version = {VERSION}")
-        elif version != VERSION:
+        elif version not in (1, VERSION):
             raise ValueError("数据库版本不兼容")
         yield db
         db.commit()

@@ -15,7 +15,8 @@ def arguments() -> argparse.Namespace:
     """限定查询条件；时间为带时区的 ISO 8601，起点包含、终点不包含。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agent")
-    parser.add_argument("--session-id")
+    parser.add_argument("--session-id", help="按会话查询，按消息首次写入的编号还原顺序")
+    parser.add_argument("--role", choices=("user", "assistant", "summary"), help="按聊天角色或旧摘要筛选")
     parser.add_argument("--id", type=int, help="按单条记录编号复核")
     parser.add_argument("--from", dest="start", help="起始时间（含）")
     parser.add_argument("--to", dest="end", help="结束时间（不含）")
@@ -47,8 +48,18 @@ def query(args: argparse.Namespace) -> None:
                (f"{time} < ?", utc(args.end) if args.end is not None else None)]
     conditions = [clause for clause, value in filters if value is not None]
     values = [value for _, value in filters if value is not None]
-    where = " WHERE " + " AND ".join(conditions) if conditions else ""
     with connection() as db:
+        # 旧库只有摘要。只读查询不升级数据库，也不改动审核校验值。
+        if db is not None and args.role:
+            if db.execute("PRAGMA user_version").fetchone()[0] == 1:
+                if args.role != "summary":
+                    conditions.append("0")
+            elif args.role == "summary":
+                conditions.append("role IS NULL")
+            else:
+                conditions.append("role = ?")
+                values.append(args.role)
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
         if args.count:
             total, maximum = (0, 0)
             if db is not None:
@@ -57,7 +68,8 @@ def query(args: argparse.Namespace) -> None:
                 ).fetchone()
             emit({"count": total, "max_id": maximum})
         elif db is not None:
-            sql = f"SELECT * FROM observations{where} ORDER BY {time}, id LIMIT ? OFFSET ?"
+            order = "id" if args.session_id is not None else f"{time}, id"
+            sql = f"SELECT * FROM observations{where} ORDER BY {order} LIMIT ? OFFSET ?"
             for row in db.execute(sql, [*values, args.limit or -1, args.offset]):
                 emit({**dict(row), "token": fingerprint(row)})
 
