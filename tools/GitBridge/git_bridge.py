@@ -22,15 +22,28 @@ import win32security
 
 
 HERE = Path(__file__).resolve()
+# remote-ext 使用 Python -I，不会自动把脚本所在目录加入模块搜索路径。
+sys.path.insert(0, str(HERE.parent))
+from git_route import github_repo, remote, repository
+
+
+def registration_path(script):
+    """原仓库升级时沿用已有任务标识。独立安装仍按实际安装路径区分。"""
+    if script.parent.parent.name == "git-solutions":
+        legacy = script.parents[2] / "ac_git-bridge" / "scripts"
+        if (legacy / "mynet.py").is_file() and not (legacy.parent / "SKILL.md").exists():
+            return legacy / script.name
+    return script
+
+
 SID = win32security.GetTokenInformation(
     win32security.OpenProcessToken(win32api.GetCurrentProcess(), 8), 1
 )[0]
 INSTALL_ID = hashlib.sha256(
-    (str(HERE).lower() + win32security.ConvertSidToStringSid(SID)).encode()
+    (str(registration_path(HERE)).lower() + win32security.ConvertSidToStringSid(SID)).encode()
 ).hexdigest()[:16]
 TASK = "AiCode-GitBridge-" + INSTALL_ID
 OWNER = "AiCode/ac_git-bridge/" + INSTALL_ID
-REPO = r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+"
 START_TIMEOUT_MS = 30000
 
 
@@ -123,34 +136,9 @@ def relay(service, repo, write=None):
             target.flush()
 
 
-def repository(value):
-    if not re.fullmatch(REPO, value) or value.split("/")[1].removesuffix(".git") in ("", ".", ".."):
-        raise argparse.ArgumentTypeError("需要 GitHub OWNER/REPO")
-    return value
-
-
 def git(*args):
-    return subprocess.check_output(["git", *args], text=True, encoding="utf-8").strip()
-
-
-def remote(name="origin", push=False):
-    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name):
-        raise ValueError("需要具名 Git 远端")
-    args = ["remote", "get-url", "--all"]
-    urls = git(*args, *(["--push"] if push else []), name).splitlines()
-    if len(urls) != 1:
-        raise ValueError(f"请先确认唯一的 {name} 地址")
-    return urls[0]
-
-
-def github_repo(url):
-    match = re.fullmatch(
-        rf"(?:git@github\.com:|ssh://git@github\.com/|ssh://git@ssh\.github\.com:443/|https://github\.com/)({REPO})",
-        url,
-    )
-    if not match:
-        raise ValueError("只支持不含凭据的 GitHub 仓库地址")
-    return repository(match[1]).removesuffix(".git") + ".git"
+    # 本地预检不能触发部分克隆的隐式联网，缺少对象时由调用方显式 fetch。
+    return subprocess.check_output(["git", "--no-lazy-fetch", *args], text=True, encoding="utf-8").strip()
 
 
 def transport(url):
@@ -225,7 +213,8 @@ def read_command(args):
             flags.append("--bare")
         if args.filter:
             flags.append("--filter=" + args.filter)
-        return invoke(url, "clone", *flags, "--", url, args.directory).returncode
+        # 保证后续默认远端与子模块校验一致，不受 clone.defaultRemoteName 影响。
+        return invoke(url, "clone", "--origin=origin", *flags, "--", url, args.directory).returncode
 
     if args.unshallow:
         flags.append("--unshallow")
@@ -247,6 +236,16 @@ def read_command(args):
     if args.pr:
         # PR 的头提交不覆盖本地分支，也不合并到工作区。
         specs.append(f"+refs/pull/{args.pr}/head:refs/github/{args.remote}/pull/{args.pr}/head")
+    if (args.refetch and (args.unshallow or args.deepen or args.depth)
+            and git("rev-parse", "--is-shallow-repository") == "true"):
+        # 加深时服务端可能把原浅边界当作已有对象，先补齐该边界内选定历史的内容。
+        # 指定单一来源时先只写对象。否则沿用具名远端的完整映射（可能含通配和排除规则）。
+        sources = (["--refmap=", url, specs[0].lstrip("+").split(":", 1)[0]]
+                   if specs else [args.remote])
+        first = invoke(url, "fetch", "--refetch", "--no-filter", "--no-tags", "--no-prune",
+                       "--no-write-fetch-head", "--no-recurse-submodules", *sources)
+        if first.returncode:
+            return first.returncode
     return invoke(url, "fetch", *flags, args.remote, *specs).returncode
 
 
@@ -376,7 +375,7 @@ def verified_push(url, name, updates):
         if sha != "missing" and old != "missing":
             if ref.startswith("refs/tags/"):
                 raise ValueError("禁止覆盖已发布的标签")
-            subprocess.run(["git", "merge-base", "--is-ancestor", old, sha], check=True)
+            subprocess.run(["git", "--no-lazy-fetch", "merge-base", "--is-ancestor", old, sha], check=True)
         pending.append((ref, sha, old))
     if pending:
         if len(pending) != len(updates):
@@ -433,7 +432,7 @@ def delete_ref(args):
         base = read_sha(args.confirm_url, heads[0])
         if base == "missing":
             raise ValueError("远端默认分支不存在")
-        subprocess.run(["git", "merge-base", "--is-ancestor", old, base], check=True)
+        subprocess.run(["git", "--no-lazy-fetch", "merge-base", "--is-ancestor", old, base], check=True)
     elif ref.startswith("refs/tags/"):
         check_tag(ref.removeprefix("refs/tags/"))
     else:
@@ -516,7 +515,6 @@ def main():
     if args.action == "relay":
         return relay(args.service, args.repo)
     if args.action == "lfs":
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
         import lfs_objects
 
         def receive(oid, size, write):
