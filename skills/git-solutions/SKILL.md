@@ -7,13 +7,19 @@ description: 仅在需要执行 Git 操作或排查 Git 故障时自动加载。
 
 遵循当前项目的分支、提交和授权规则。先核对仓库、工作区、目标分支及操作范围。普通代码阅读、讨论 Git 概念或浏览 GitHub 资料时无需加载。
 
+## 先判断平台再选择工具（必须遵守）
+
+1. 先根据 `origin`、目标 URL 或用户明确提供的平台，判断当前操作是否针对 GitHub。`github.com`、`ssh.github.com` 和 `api.github.com` 均视为 GitHub 目标。
+2. 如果是 GitHub，先判断 GitHub 专用工具是否支持当前操作。支持时优先使用专用工具；不支持时直接回退到原生 Git、HTTPS 或其他已授权方式，不重复尝试明显不适用的路径。
+3. 如果不是 GitHub，直接按通用 Git 规则选择原生 Git、SSH 或 HTTPS。GitHub 专用脚本、网页和 API 不作为默认路径。
+
 ## 按任务选择工具
 
 | 任务或现象 | 执行方式 |
 | --- | --- |
 | 本地检查和提交 | 原生 Git 执行 `git status -sb`、`git diff`、`git diff --cached`。只暂存确认的路径，核对后提交，用 `git rev-parse HEAD` 记录结果。 |
-| 克隆、查询、同步 | 优先沿用已配置的 SSH 或 HTTPS。用 `git ls-remote origin` 测试读取，按需 `git clone` 或 `git fetch origin`。核对分支和本地改动后按项目规则合入，要求快进时用 `git merge --ff-only origin/<分支>`。 |
-| 常规推送 | 按下文「推送与验证」确认后，复核源分支仍指向该提交，用 `git push origin <已确认的完整SHA>:refs/heads/<分支>`，再用 `git ls-remote origin refs/heads/<分支>` 回读。若推送地址与读取地址不同，须核对并从实际推送目标验证。 |
+| 克隆、查询、同步 | 先按上文判断平台和工具支持情况。GitHub 专用工具支持时优先使用；否则使用已配置的 SSH 或 HTTPS。核对分支和本地改动后按项目规则合入，要求快进时用 `git merge --ff-only origin/<分支>`。 |
+| 常规推送 | 先按上文判断平台和工具支持情况，再按下文「推送与验证」确认后执行。通用 Git 推送使用 `git push origin <已确认的完整SHA>:refs/heads/<分支>`，完成后回读远程 SHA。若推送地址与读取地址不同，须核对并从实际推送目标验证。 |
 | 连接不上远端 | 先区分网络、主机指纹、身份认证和仓库权限。仅在网络策略允许、已有授权时切换 SSH 或 HTTPS。已知当前环境某条路径不可用时，可直接选择验证过的方式。 |
 | GitHub 原生连接失败 | 可用 Python 的 Dulwich 处理 Git 对象和协议，Paramiko 连接 SSH 443。附带脚本仅支持 GitHub 的 `probe`、`clone`、`verify`、`push`，不提供 fetch 或 pull。其他平台使用原生 Git 和对应平台授权工具。 |
 | Dulwich 读取本地对象失败 | 原生 Git 能验证对象时，按「隔离推送」选择内存或临时仓库。认证、权限或非快进错误按「异常处理」排查。 |
@@ -33,7 +39,7 @@ description: 仅在需要执行 Git 操作或排查 Git 故障时自动加载。
 
 ## 准备并运行
 
-从技能目录执行。先尝试导入依赖，缺失时安装到可复用的临时目录。若已有旧版依赖缓存，可直接将下方 `$gitDeps` 指向已有目录。优先用 `ssh -G github.com` 读取当前电脑对 GitHub 生效的 `IdentityFile` 配置，按配置顺序选取实际存在的私钥。若命令不可用，查看 `~/.ssh/config` 中匹配 GitHub 的 `Host` 条目及其 `Include` 文件，或用已知的 GitHub SSH Host 别名重新查询。多个身份可用时，优先使用已知能访问目标仓库的身份。下面的示例使用查询到的第一个有效候选，必要时将 `$gitKey` 设为已确认的私钥路径。
+从技能目录执行。确认目标为 GitHub 且选择 GitHub 专用 Python SSH 方式后，先尝试导入依赖，缺失时安装到可复用的临时目录。若已有旧版依赖缓存，可直接将下方 `$gitDeps` 指向已有目录。再用 `ssh -G github.com` 读取当前电脑对 GitHub 生效的 `IdentityFile` 配置，按配置顺序选取实际存在的私钥。若命令不可用，查看 `~/.ssh/config` 中匹配 GitHub 的 `Host` 条目及其 `Include` 文件，或用已知的 GitHub SSH Host 别名重新查询。多个身份可用时，优先使用已知能访问目标仓库的身份。下面的示例使用查询到的第一个有效候选，必要时将 `$gitKey` 设为已确认的私钥路径。
 
 ```powershell
 $gitDeps = Join-Path ([IO.Path]::GetTempPath()) 'git-solutions-python'
