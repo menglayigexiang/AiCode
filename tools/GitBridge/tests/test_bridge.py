@@ -82,6 +82,28 @@ def sandbox():
 
 
 class BridgeTests(unittest.TestCase):
+    def test_submodule_pinned_commit(self):
+        with sandbox() as root, chdir(root), patch.object(bridge, "HERE", Path(__file__).resolve()):
+            sub = Path(root, "child")
+            git("init", "-q", "-b", "main", sub)
+            git("-C", sub, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                "-c", "commit.gpgSign=false", "commit", "-qm", "child", "--allow-empty")
+            oid = git("-C", sub, "rev-parse", "HEAD")
+            git("init", "-q", "-b", "main", "parent")
+            with chdir("parent"), patch.dict(os.environ, {"TEST_BARE": str(sub)}):
+                git("remote", "add", "origin", "git@github.com:test/parent.git")
+                git("config", "--file", ".gitmodules", "submodule.lib.path", "my lib")
+                git("config", "--file", ".gitmodules", "submodule.lib.url", "../child.git")
+                git("add", ".gitmodules")
+                git("update-index", "--add", "--cacheinfo", f"160000,{oid},my lib")
+                self.assertEqual(cli("submodule", "--recursive"), 0)
+                self.assertEqual(git("-C", "my lib", "rev-parse", "HEAD"), oid)
+                self.assertEqual(git("-C", "my lib", "remote", "get-url", "origin"),
+                                 "git@github.com:test/child.git")
+                git("config", "submodule.lib.url", "https://example.invalid/test/repo.git")
+                with self.assertRaises(ValueError):
+                    cli("submodule")
+
     def test_atomic_publish_and_confirmed_cleanup(self):
         with sandbox() as root, chdir(root), patch.object(bridge, "HERE", Path(__file__).resolve()):
             bare = Path(root, "remote.git")

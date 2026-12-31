@@ -242,6 +242,53 @@ def read_command(args):
     return invoke(url, "fetch", *flags, args.remote, *specs).returncode
 
 
+def update_submodules(root, recursive, ancestors=frozenset()):
+    """逐层解析 .gitmodules，只通过当前模块已核实的 GitHub URL 更新固定提交。"""
+    root = root.resolve()
+    manifest = root / ".gitmodules"
+    if not manifest.exists():
+        return
+    if manifest.is_symlink() or not manifest.is_file():
+        raise ValueError("无效的 .gitmodules")
+    raw = subprocess.run(
+        ["git", "-C", str(root), "config", "--no-includes", "-z", "--file", ".gitmodules",
+         "--get-regexp", r"^submodule\..*\.path$"], stdout=subprocess.PIPE,
+    )
+    if raw.returncode == 1 and not raw.stdout:
+        return
+    raw.check_returncode()
+    for record in raw.stdout.decode("utf-8").split("\0"):
+        if not record:
+            continue
+        field, path = record.split("\n", 1)
+        dest = (root / path).resolve()
+        if not path or Path(path).anchor or ".." in Path(path).parts or root not in dest.parents:
+            raise ValueError("子模块路径必须在当前工作区内")
+        args = ["-C", str(root), "--literal-pathspecs"]
+        # init 只登记本地子模块配置，由原生 Git 处理相对地址。
+        git(*args, "submodule", "init", "--", path)
+        key = field.removesuffix(".path") + ".url"
+        url = git("-C", str(root), "config", "--local", "--get", key)
+        repo = github_repo(url)
+        if (dest / ".git").exists():
+            actual = git("-C", str(dest), "remote", "get-url", "--all", "origin")
+            if actual != url:
+                raise ValueError("已检出的子模块与登记地址不一致，请核对子模块的 origin")
+        entry = git(*args, "ls-files", "--stage", "--", path)
+        match = re.match(r"160000 ([0-9a-f]{40}) 0\t", entry)
+        if not match:
+            raise ValueError(f"找不到唯一的子模块固定提交 {path}")
+        marker = (repo.lower(), match[1])
+        if marker in ancestors:
+            raise ValueError("检测到循环子模块")
+        result = invoke(url, *args, "submodule", "update", "--init", "--checkout", "--", path)
+        result.check_returncode()
+        if git("-C", str(dest), "rev-parse", "--verify", "HEAD") != match[1]:
+            raise RuntimeError(f"子模块提交校验失败 {path}")
+        if recursive:
+            update_submodules(dest, recursive, ancestors | {marker})
+
+
 def read_refs(url, refs):
     """ls-remote 的模式也匹配路径后缀，只有完整引用名一致才算命中。"""
     result = invoke(url, "ls-remote", "--refs", url, *refs, capture=True)
@@ -412,6 +459,9 @@ def main():
     clone.add_argument("-b", "--branch")
     clone.add_argument("--depth", type=positive)
     clone.add_argument("--filter", choices=("blob:none", "tree:0"))
+    clone.add_argument("--recurse-submodules", action="store_true")
+    modules = commands.add_parser("submodule", help="按索引固定提交初始化或更新 GitHub 子模块")
+    modules.add_argument("--recursive", action="store_true")
     for flag in ("no-tags", "single-branch", "bare", "no-checkout"):
         clone.add_argument("--" + flag, action="store_true")
     fetch = commands.add_parser("fetch", parents=[named])
@@ -450,6 +500,16 @@ def main():
         return relay(args.service, args.repo)
     if args.action == "delete-ref":
         return delete_ref(args)
+    if args.action == "submodule":
+        update_submodules(Path(git("rev-parse", "--show-toplevel")), args.recursive)
+        return 0
+    if args.action == "clone" and args.recurse_submodules:
+        if args.bare or args.no_checkout or args.filter:
+            parser.error("递归子模块需要完整检出的工作区")
+        status = read_command(args)
+        if status == 0:
+            update_submodules(Path(args.directory), True)
+        return status
     if args.action in ("push", "push-tag"):
         return push(args)
     if args.action == "ls-remote" and args.repo and args.remote != "origin":
