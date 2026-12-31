@@ -1,5 +1,5 @@
 ---
-name: work-with-me
+name: ac_work-with-me
 description: 新建会话时按接入规则加载，或由用户主动调用。了解用户已确认的个人画像，主动适应用户的协作习惯，遵守用户的明确要求。
 ---
 
