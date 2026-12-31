@@ -1,6 +1,6 @@
 """离线测试。通过本机管道把真实 Git 服务接到 MyNet 的通道接口。"""
 import argparse
-from contextlib import chdir
+from contextlib import chdir, contextmanager
 import os
 from pathlib import Path
 import secrets
@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -58,7 +59,39 @@ def git(*args):
     return subprocess.check_output(["git", *args], timeout=45).strip().decode()
 
 
+@contextmanager
+def sandbox():
+    """Git 拒绝引用后，其 Windows 子进程可能稍后才释放工作目录。"""
+    temp = tempfile.TemporaryDirectory(prefix="git bridge ")
+    try:
+        yield temp.name
+    finally:
+        for attempt in range(31):
+            try:
+                temp.cleanup()
+                break
+            except PermissionError:
+                if attempt == 30:
+                    raise
+                time.sleep(0.2)
+
+
 class BridgeTests(unittest.TestCase):
+    def test_exact_remote_ref(self):
+        ref = "refs/heads/main"
+        suffix = b"a" * 40 + b"\trefs/heads/archive/refs/heads/main\n"
+        exact = b"b" * 40 + b"\trefs/heads/main\n"
+        with patch.object(bridge, "invoke") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = suffix
+            self.assertEqual(bridge.read_sha("url", ref), "missing")
+            run.return_value.stdout = suffix + exact
+            self.assertEqual(bridge.read_sha("url", ref), "b"*40)
+            for bad in (exact + exact, b"bad response"):
+                run.return_value.stdout = bad
+                with self.assertRaises(RuntimeError):
+                    bridge.read_sha("url", ref)
+
     def test_pre_push_rejects_intervening_fast_forward(self):
         ref, sha, old = "refs/heads/main", "1"*40, "2"*40
         line = f"HEAD {sha} {ref} {old}\n".encode()
@@ -100,7 +133,7 @@ class BridgeTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_pack_round_trip(self):
-        with tempfile.TemporaryDirectory(prefix="git bridge ") as root:
+        with sandbox() as root:
             bare = Path(root, "server.git")
             source = Path(root, "source")
             target = Path(root, "target")
@@ -130,17 +163,28 @@ class BridgeTests(unittest.TestCase):
                     self.assertEqual(git("-C", bare, "rev-parse", "HEAD"), tip)
                     args.expected_remote = tip
                     self.assertEqual(bridge.push(args), 0)
+                    self.assertEqual(git("rev-parse", "refs/remotes/origin/main"), args.confirm_sha)
                 subprocess.run([*bridge.transport(url), "clone", url, target],
                                cwd=root, check=True, timeout=60)
                 self.assertEqual(git("-C", target, "remote", "get-url", "origin"), url)
                 self.assertEqual((target / "data.bin").read_bytes(), content)
                 self.assertEqual(git("-C", source, "rev-parse", "HEAD"), git("-C", bare, "rev-parse", "HEAD"))
                 git("-C", target, "fsck", "--strict")
+                # 服务端只保留同名标签，不能把客户端快进到该标签。
+                git("-C", bare, "tag", "main", args.confirm_sha)
+                git("-C", bare, "update-ref", "-d", "refs/heads/main")
+                git("-C", target, "update-ref", "refs/heads/main", tip)
+                with chdir(target), patch.object(sys, "argv", ["bridge", "pull", "main"]):
+                    self.assertNotEqual(bridge.main(), 0)
+                    self.assertEqual(git("rev-parse", "HEAD"), tip)
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["check-update"]:
-        sys.exit(bridge.main())
+        try:
+            sys.exit(bridge.main())
+        except ValueError:
+            sys.exit("pre-push: rejected unexpected update")
     if sys.argv[1:2] == ["relay"]:
         bridge.launch_task = lambda session: threading.Thread(
             target=local_worker, args=(session,), daemon=True

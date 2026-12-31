@@ -168,10 +168,20 @@ def check_branch(branch):
 
 
 def read_sha(url, ref):
+    """ls-remote 的模式也匹配路径后缀，只有完整引用名一致才算命中。"""
     result = invoke(url, "ls-remote", "--refs", url, ref, capture=True)
     if result.returncode:
         raise RuntimeError("无法核实远端 SHA")
-    return result.stdout.split()[0].decode() if result.stdout else "missing"
+    found = None
+    for line in result.stdout.splitlines():
+        oid, sep, name = line.partition(b"\t")
+        if not sep or not re.fullmatch(rb"[0-9a-f]{40}", oid):
+            raise RuntimeError("远端引用格式异常")
+        if name == ref.encode("utf-8"):
+            if found is not None:
+                raise RuntimeError("远端返回重复引用")
+            found = oid.decode("ascii")
+    return found or "missing"
 
 
 def guard_update(lines, ref, sha, before):
@@ -211,8 +221,10 @@ def push(args):
         subprocess.run(["git", "merge-base", "--is-ancestor", before, sha], check=True)
     if git("rev-parse", "--verify", ref) != sha:
         raise ValueError("预检期间本地分支发生变化，请重新确认")
+    # 使用具名远端，让 Git 按其 fetch 映射维护远端跟踪分支。
     result = invoke(url, *push_guard(ref, sha, before), "-c", "push.followTags=false",
-                    "push", "--recurse-submodules=no", url, f"{sha}:{ref}")
+                    "-c", "remote.origin.mirror=false",
+                    "push", "--recurse-submodules=no", "origin", f"{sha}:{ref}")
     if read_sha(url, ref) != sha:
         raise RuntimeError("推送未通过回读校验，请勿自动重试")
     print("PUSH_VERIFIED", ref, sha)
@@ -257,7 +269,8 @@ def main():
     check_branch(args.branch)
     if git("branch", "--show-current") != args.branch:
         raise ValueError("请先切换至同名本地分支")
-    return invoke(url, "pull", "--ff-only", "--no-recurse-submodules", "origin", args.branch).returncode
+    return invoke(url, "pull", "--ff-only", "--no-recurse-submodules",
+                  "origin", "refs/heads/" + args.branch).returncode
 
 
 if __name__ == "__main__":
