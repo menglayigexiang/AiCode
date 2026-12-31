@@ -3,13 +3,45 @@ from pathlib import Path
 import sys
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import mynet
 
 
 class MyNetTests(unittest.TestCase):
+    def test_public_github_routes(self):
+        for args, suffix in (
+            ("repo 0 1 open", ""), ("pulls 52 1 open", "/pulls/52"),
+            ("releases 0 2 open", "/releases?per_page=30&page=2"),
+            ("latest 0 1 open", "/releases/latest"),
+            ("runs 123 1 open", "/actions/runs/123"),
+        ):
+            self.assertEqual(mynet.public_path(("github test/repo " + args).encode()),
+                             "/repos/test/repo" + suffix)
+        for request in (b"github test/.. repo 0 1 all", b"github a/b arbitrary 0 1 all",
+                        b"github a/b releases 0 1 open\n", b"github x/y pulls 1/merge 1 open"):
+            with self.assertRaises(ValueError):
+                mynet.public_path(request)
+
+    def test_public_github_is_read_only(self):
+        pipe = Mock()
+        pipe.recv_bytes.return_value = b"github test/repo issues 0 1 open"
+        with patch.object(mynet.http.client, "HTTPSConnection") as factory, \
+             patch.object(mynet.paramiko, "SSHClient") as ssh:
+            conn = factory.return_value
+            result = conn.getresponse.return_value
+            result.status = 200
+            result.read.return_value = b'[{"number":2},{"number":1,"pull_request":{}}]'
+            self.assertEqual(mynet.serve(pipe, None), 0)
+            factory.assert_called_once_with("api.github.com", timeout=30)
+            self.assertEqual(conn.request.call_args.args, ("GET", "/repos/test/repo/issues?per_page=30&page=1&state=open"))
+            self.assertNotIn("Authorization", conn.request.call_args.kwargs["headers"])
+            self.assertEqual(mynet.json.loads(pipe.send_bytes.call_args_list[0].args[0][1:]), [{"number":2}])
+            result.status = 403
+            self.assertEqual(mynet.serve(pipe, None), 1)
+            ssh.assert_not_called()
+
     def test_only_github_git_services(self):
         self.assertEqual(mynet.request_command(b"git-upload-pack user/a.git"),
                          "git-upload-pack 'user/a.git'")

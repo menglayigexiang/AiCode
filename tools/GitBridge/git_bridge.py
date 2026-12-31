@@ -88,8 +88,9 @@ def launch_task(session):
 
 def relay(service, repo):
     """第一条消息传递服务与仓库。空消息只结束上行，下行继续读到退出状态。"""
-    for fd in (0, 1):
-        msvcrt.setmode(fd, os.O_BINARY)
+    if service != "github":
+        for fd in (0, 1):
+            msvcrt.setmode(fd, os.O_BINARY)
     session = secrets.token_hex(16)
     with create_pipe(session) as pipe:
         connect_worker(pipe, session, launch_task)
@@ -105,7 +106,8 @@ def relay(service, repo):
             except (OSError, EOFError):
                 pipe.close()
 
-        threading.Thread(target=upload, daemon=True).start()
+        if service != "github":
+            threading.Thread(target=upload, daemon=True).start()
         while True:
             frame = pipe.recv_bytes(65536)
             if frame[:1] == b"X" and len(frame) == 2:
@@ -448,6 +450,12 @@ def main():
     bridge.add_argument("repo", type=repository)
     named = argparse.ArgumentParser(add_help=False)
     named.add_argument("--remote", default="origin", help="已配置的 GitHub 远端名")
+    api = commands.add_parser("github", parents=[named], help="只读查询 GitHub 公开资源")
+    api.add_argument("resource", choices=("repo", "pulls", "issues", "releases", "latest", "runs"))
+    api.add_argument("--repo", type=repository)
+    api.add_argument("--number", type=positive)
+    api.add_argument("--page", type=positive)
+    api.add_argument("--state", choices=("open", "closed", "all"))
     ls = commands.add_parser("ls-remote", parents=[named])
     ls.add_argument("repo", nargs="?", type=repository)
     for flag in ("heads", "tags", "refs", "symref"):
@@ -498,6 +506,18 @@ def main():
     args = parser.parse_args()
     if args.action == "relay":
         return relay(args.service, args.repo)
+    if args.action == "github":
+        if args.repo and args.remote != "origin":
+            parser.error("仓库和 --remote 只能指定一项")
+        if args.resource in ("repo", "latest") and (args.page or args.number):
+            parser.error("此查询不支持分页或编号")
+        if args.number and (args.page or args.state):
+            parser.error("查询详情时不能附加列表参数")
+        if args.state and args.resource not in ("pulls", "issues"):
+            parser.error("--state 仅用于 PR 或 Issue 列表")
+        repo = (args.repo or github_repo(remote(args.remote))).removesuffix(".git")
+        return relay("github", f"{repo} {args.resource} {args.number or 0} "
+                     f"{args.page or 1} {args.state or 'open'}")
     if args.action == "delete-ref":
         return delete_ref(args)
     if args.action == "submodule":

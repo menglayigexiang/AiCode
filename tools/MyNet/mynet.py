@@ -2,6 +2,8 @@
 import argparse
 import base64
 import hashlib
+import http.client
+import json
 from multiprocessing.connection import PipeClient
 import re
 import sys
@@ -99,11 +101,63 @@ def transfer(pipe, channel, *, command=None, idle_seconds=300):
             raise TimeoutError(f"Git 通道连续 {idle_seconds} 秒无数据，已关闭")
 
 
+def public_path(request):
+    """公开 REST 查询只接受固定资源名，客户端不能指定主机、请求头或 HTTP 方法。"""
+    match = re.fullmatch(
+        r"github ([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+) (repo|pulls|issues|releases|latest|runs) "
+        r"([0-9]{1,18}) ([1-9][0-9]{0,6}) (open|closed|all)", request.decode("ascii")
+    )
+    if not match or match[2] in (".", ".."):
+        raise ValueError("无效的 GitHub 公开查询")
+    owner, repo, resource, number, page, state = match.groups()
+    base = f"/repos/{owner}/{repo}"
+    if resource in ("repo", "latest"):
+        if number != "0":
+            raise ValueError("该资源不支持编号")
+        return base if resource == "repo" else base + "/releases/latest"
+    endpoint = base + "/" + ("actions/runs" if resource == "runs" else resource)
+    if number != "0":
+        return endpoint + "/" + number
+    query = f"?per_page=30&page={page}"
+    if resource in ("issues", "pulls"):
+        query += "&state=" + state
+    return endpoint + query
+
+
+def public_query(pipe, request):
+    path = public_path(request)
+    connection = http.client.HTTPSConnection("api.github.com", timeout=30)
+    try:
+        connection.request("GET", path, headers={
+            "Accept": "application/vnd.github+json", "User-Agent": "AiCode-GitBridge",
+        })
+        response = connection.getresponse()
+        if response.status != 200:
+            raise OSError(f"GitHub 公开 API 返回 HTTP {response.status}，请检查可见性、编号或限流")
+        limit = 8 * 1024 * 1024
+        body = response.read(limit + 1)
+        if len(body) > limit:
+            raise ValueError("GitHub 响应超过 8 MiB")
+        value = json.loads(body)
+        if "/issues?" in path:
+            value = [item for item in value if "pull_request" not in item]
+        data = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        for offset in range(0, len(data), 32768):
+            pipe.send_bytes(b"O" + data[offset:offset+32768])
+    finally:
+        connection.close()
+
+
 def serve(pipe, key):
     try:
         if not pipe.poll(15):
             raise TimeoutError("等待 Git 服务请求超时")
-        command = request_command(pipe.recv_bytes(512))
+        request = pipe.recv_bytes(512)
+        if request.startswith(b"github "):
+            public_query(pipe, request)
+            pipe.send_bytes(b"X\x00")
+            return 0
+        command = request_command(request)
         with paramiko.SSHClient() as client:
             client.set_missing_host_key_policy(GitHubKey())
             client.connect(
@@ -115,7 +169,7 @@ def serve(pipe, key):
             transport.set_keepalive(30)
             with transport.open_session(timeout=20) as channel:
                 status = transfer(pipe, channel, command=command)
-    except (ValueError, EOFError, OSError, paramiko.SSHException) as exc:
+    except (ValueError, EOFError, OSError, http.client.HTTPException, paramiko.SSHException) as exc:
         pipe.send_bytes(f"E MyNet: {type(exc).__name__}: {exc}\n".encode("utf-8"))
         status = 1
     pipe.send_bytes(bytes((ord("X"), status)))
