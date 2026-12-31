@@ -22,15 +22,28 @@ import win32security
 
 
 HERE = Path(__file__).resolve()
+# remote-ext 使用 Python -I，不会自动把脚本所在目录加入模块搜索路径。
+sys.path.insert(0, str(HERE.parent))
+from git_route import github_repo, remote, repository
+
+
+def registration_path(script):
+    """原仓库升级时沿用已有任务标识。独立安装仍按实际安装路径区分。"""
+    if script.parent.parent.name == "git-solutions":
+        legacy = script.parents[2] / "ac_git-bridge" / "scripts"
+        if (legacy / "mynet.py").is_file() and not (legacy.parent / "SKILL.md").exists():
+            return legacy / script.name
+    return script
+
+
 SID = win32security.GetTokenInformation(
     win32security.OpenProcessToken(win32api.GetCurrentProcess(), 8), 1
 )[0]
 INSTALL_ID = hashlib.sha256(
-    (str(HERE).lower() + win32security.ConvertSidToStringSid(SID)).encode()
+    (str(registration_path(HERE)).lower() + win32security.ConvertSidToStringSid(SID)).encode()
 ).hexdigest()[:16]
 TASK = "AiCode-GitBridge-" + INSTALL_ID
 OWNER = "AiCode/ac_git-bridge/" + INSTALL_ID
-REPO = r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+"
 START_TIMEOUT_MS = 30000
 
 
@@ -123,36 +136,9 @@ def relay(service, repo, write=None):
             target.flush()
 
 
-def repository(value):
-    if not re.fullmatch(REPO, value) or value.split("/")[1].removesuffix(".git") in ("", ".", ".."):
-        raise argparse.ArgumentTypeError("需要 GitHub OWNER/REPO")
-    return value
-
-
 def git(*args):
     # 本地预检不能触发部分克隆的隐式联网，缺少对象时由调用方显式 fetch。
     return subprocess.check_output(["git", "--no-lazy-fetch", *args], text=True, encoding="utf-8").strip()
-
-
-def remote(name="origin", push=False):
-    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name):
-        raise ValueError("需要具名 Git 远端")
-    args = ["remote", "get-url", "--all"]
-    urls = git(*args, *(["--push"] if push else []), name).splitlines()
-    if len(urls) != 1:
-        raise ValueError(f"请先确认唯一的 {name} 地址")
-    return urls[0]
-
-
-def github_repo(url):
-    match = re.fullmatch(
-        rf"(?ai:git@github\.com:|ssh://git@github\.com(?::22)?/|"
-        rf"ssh://git@ssh\.github\.com:443/|https://github\.com(?::443)?/)({REPO})/?",
-        url,
-    )
-    if not match:
-        raise ValueError("只支持不含凭据的 GitHub 仓库地址")
-    return repository(match[1]).removesuffix(".git") + ".git"
 
 
 def transport(url):
@@ -529,7 +515,6 @@ def main():
     if args.action == "relay":
         return relay(args.service, args.repo)
     if args.action == "lfs":
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
         import lfs_objects
 
         def receive(oid, size, write):

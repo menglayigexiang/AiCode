@@ -2,13 +2,18 @@
 
 ## GitBridge 和 MyNet
 
-仅修改 `tools/GitBridge` 和 `tools/MyNet` 中的 Python 源文件。运行环境、安装与用户操作见 [ac_git-bridge](../skills/ac_git-bridge/SKILL.md)。运行时只需要该技能目录和安装好的 Python 依赖，无需保留本目录。
+运行脚本的源码在 `tools/GitBridge` 和 `tools/MyNet`。运行环境、安装与用户操作见 [git-solutions](../skills/git-solutions/SKILL.md)。只分发这个技能目录。原仓库 `skills/ac_git-bridge/scripts/mynet.py` 仅为已注册的旧计划任务转调新脚本，独立安装无需该文件。
 
 ```text
-Git remote-ext ⇄ GitBridge ⇄ 本机命名管道 ⇄ MyNet ⇄ GitHub SSH
-                    └─ 请求 Windows 任务计划程序启动本次 MyNet
+git-solutions
+├─ 本地操作 → 原生 Git
+└─ git_route.py 检查目标地址
+   ├─ 其他远端 → 原生 Git
+   └─ GitHub → Git remote-ext ⇄ GitBridge ⇄ 本机命名管道 ⇄ MyNet ⇄ GitHub SSH
+                                  └─ 请求 Windows 任务计划程序启动本次 MyNet
 ```
 
+- 分流脚本只读取地址，按主机名匹配。克隆时解析目标 URL，已有远端通过 Git 读取，推送单独检查 push URL。技能根据结果执行命令，不修改全局 Git 配置。其他远端不依赖 Windows 组件。
 - GitBridge 生成 128 位随机会话标识。管道只允许当前用户访问，拒绝远程客户端。Windows 任务按需并行启动，每个实例只接收一个会话标识。
 - 桥接端先发服务名与仓库路径，后续消息传输原始 Git 数据。空消息表示 Git 上行结束。MyNet 返回的消息以 O、E、X 分别标识标准输出、错误输出和退出码。禁止将日志混入标准输出。
 - Git 数据传输只使用 GitHub 的 upload-pack 和 receive-pack。读取时通过 SSH 请求 Git 协议 v2。启动管道连接限时 30 秒，SSH 连接、握手及认证分别限时 20 秒。Git 通道连续 300 秒没有双向数据时关闭，正常传输无总时长限制。
