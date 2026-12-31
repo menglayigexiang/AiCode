@@ -235,10 +235,12 @@ def read_command(args):
         flags.append("--tags")
     if args.prune:
         flags.append("--prune")
+    if args.refetch:
+        flags.extend(["--refetch", "--no-filter"])
     specs = []
     if args.branch:
         check_branch(args.branch)
-        specs.append("refs/heads/" + args.branch)
+        specs.append(f"+refs/heads/{args.branch}:refs/remotes/{args.remote}/{args.branch}")
     if args.tag:
         check_tag(args.tag)
         specs.append(f"refs/tags/{args.tag}:refs/tags/{args.tag}")
@@ -480,6 +482,7 @@ def main():
         clone.add_argument("--" + flag, action="store_true")
     fetch = commands.add_parser("fetch", parents=[named])
     fetch.add_argument("--prune", action="store_true")
+    fetch.add_argument("--refetch", action="store_true", help="重新获取所选历史，补齐部分克隆遗漏的对象")
     depth = fetch.add_mutually_exclusive_group()
     depth.add_argument("--depth", type=positive)
     depth.add_argument("--deepen", type=positive)

@@ -177,6 +177,7 @@ class BridgeTests(unittest.TestCase):
                 git("-C", source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                     "-c", "commit.gpgSign=false", "commit", "-qm", label, "--allow-empty")
             git("-C", source, "tag", "release", "HEAD~1")
+            git("-C", source, "branch", "work")
             git("-C", source, "update-ref", "refs/pull/7/head", "HEAD")
             with patch.dict(os.environ, {"TEST_BARE": str(source)}):
                 self.assertEqual(cli("clone", "test/repo", "client", "--depth", "1",
@@ -184,6 +185,8 @@ class BridgeTests(unittest.TestCase):
                 with chdir("client"):
                     self.assertEqual(git("rev-list", "--count", "HEAD"), "1")
                     self.assertEqual(git("tag"), "")
+                    self.assertEqual(cli("fetch", "--branch", "work", "--refetch"), 0)
+                    self.assertEqual(git("rev-parse", "refs/remotes/origin/work"), git("rev-parse", "HEAD"))
                     git("remote", "add", "other", "https://github.com/test/repo.git")
                     git("update-ref", "refs/remotes/other/removed", "HEAD")
                     self.assertEqual(cli("fetch", "--remote", "other", "--prune", "--unshallow", "--tags"), 0)

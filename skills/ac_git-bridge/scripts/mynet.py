@@ -141,7 +141,13 @@ def public_query(pipe, request):
             raise ValueError("GitHub 响应超过 8 MiB")
         value = json.loads(body)
         if "/issues?" in path:
-            value = [item for item in value if "pull_request" not in item]
+            # GitHub 在同一个分页序列中返回 Issue 和 PR。过滤后空页也可能还有下一页。
+            more = 'rel="next"' in (response.getheader("Link") or "")
+            page = int(re.search(r"[&?]page=(\d+)", path)[1])
+            value = {"issues": [item for item in value if "pull_request" not in item],
+                     "next_page": page + 1 if more else None}
+        elif "/issues/" in path and "pull_request" in value:
+            raise ValueError("该编号是 PR，请使用 github pulls --number 查询")
         data = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         for offset in range(0, len(data), 32768):
             pipe.send_bytes(b"O" + data[offset:offset+32768])

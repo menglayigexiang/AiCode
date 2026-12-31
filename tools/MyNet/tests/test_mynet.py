@@ -59,12 +59,17 @@ class MyNetTests(unittest.TestCase):
             conn = factory.return_value
             result = conn.getresponse.return_value
             result.status = 200
+            result.getheader.return_value = '<https://api.github.com/repos/test/repo/issues?page=2>; rel="next"'
             result.read.return_value = b'[{"number":2},{"number":1,"pull_request":{}}]'
             self.assertEqual(mynet.serve(pipe, None), 0)
             factory.assert_called_once_with("api.github.com", timeout=30)
             self.assertEqual(conn.request.call_args.args, ("GET", "/repos/test/repo/issues?per_page=30&page=1&state=open"))
             self.assertNotIn("Authorization", conn.request.call_args.kwargs["headers"])
-            self.assertEqual(mynet.json.loads(pipe.send_bytes.call_args_list[0].args[0][1:]), [{"number":2}])
+            self.assertEqual(mynet.json.loads(pipe.send_bytes.call_args_list[0].args[0][1:]),
+                             {"issues": [{"number":2}], "next_page": 2})
+            pipe.recv_bytes.return_value = b"github test/repo issues 1 1 open"
+            result.read.return_value = b'{"number":1,"pull_request":{}}'
+            self.assertEqual(mynet.serve(pipe, None), 1)
             result.status = 403
             self.assertEqual(mynet.serve(pipe, None), 1)
             ssh.assert_not_called()
