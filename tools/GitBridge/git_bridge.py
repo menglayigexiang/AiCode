@@ -127,23 +127,29 @@ def git(*args):
     return subprocess.check_output(["git", *args], text=True, encoding="utf-8").strip()
 
 
-def remote(push=False):
+def remote(name="origin", push=False):
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name):
+        raise ValueError("需要具名 Git 远端")
     args = ["remote", "get-url", "--all"]
-    urls = git(*args, *(["--push"] if push else []), "origin").splitlines()
+    urls = git(*args, *(["--push"] if push else []), name).splitlines()
     if len(urls) != 1:
-        raise ValueError("请先确认唯一的 origin 地址")
+        raise ValueError(f"请先确认唯一的 {name} 地址")
     return urls[0]
 
 
-def transport(url):
-    """限定本次 Git 命令的精确 URL 映射，clone 保存原 GitHub 地址。"""
+def github_repo(url):
     match = re.fullmatch(
         rf"(?:git@github\.com:|ssh://git@github\.com/|ssh://git@ssh\.github\.com:443/|https://github\.com/)({REPO})",
         url,
     )
     if not match:
         raise ValueError("只支持不含凭据的 GitHub 仓库地址")
-    repo = repository(match[1].removesuffix(".git")) + ".git"
+    return repository(match[1]).removesuffix(".git") + ".git"
+
+
+def transport(url):
+    """仅在本次 Git 命令中改写 URL，clone 保存原 GitHub 地址。"""
+    repo = github_repo(url)
 
     def ext_path(path):
         return Path(path).as_posix().replace("%", "%%").replace(" ", "% ")
@@ -165,6 +171,75 @@ def invoke(url, *args, capture=False):
 def check_branch(branch):
     if branch.startswith("-") or git("check-ref-format", "--branch", branch) != branch:
         raise ValueError("分支名无效")
+
+
+def check_tag(tag):
+    if tag.startswith("-") or git("check-ref-format", "--normalize", "refs/tags/" + tag) != "refs/tags/" + tag:
+        raise ValueError("标签名无效")
+
+
+def positive(value):
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("需要正整数")
+    return number
+
+
+def read_command(args):
+    """由原生 Git 处理选定的读操作，不接受可替换传输程序的任意参数。"""
+    repo = getattr(args, "repo", None)
+    url = "git@github.com:" + repo.removesuffix(".git") + ".git" if repo else remote(args.remote)
+    if args.action == "ls-remote":
+        flags = [flag for flag, enabled in (
+            ("--heads", args.heads), ("--tags", args.tags), ("--refs", args.refs),
+            ("--symref", args.symref)) if enabled]
+        return invoke(url, "ls-remote", *flags, "--", url, *args.pattern).returncode
+    if args.action == "pull":
+        check_branch(args.branch)
+        if git("branch", "--show-current") != args.branch:
+            raise ValueError("请先切换至同名本地分支")
+        mode = ["--ff-only"] if args.mode == "ff-only" else (
+            ["--rebase"] if args.mode == "rebase" else ["--no-rebase", "--ff", "--no-edit"])
+        return invoke(url, "pull", *mode, "--no-recurse-submodules",
+                      args.remote, "refs/heads/" + args.branch).returncode
+    flags = ["--no-recurse-submodules"]
+    if args.depth:
+        flags.append(f"--depth={args.depth}")
+    if args.no_tags:
+        flags.append("--no-tags")
+    if args.action == "clone":
+        if args.branch:
+            check_branch(args.branch)
+            flags.append("--branch=" + args.branch)
+        if args.single_branch:
+            flags.append("--single-branch")
+        if args.no_checkout:
+            flags.append("--no-checkout")
+        if args.bare:
+            flags.append("--bare")
+        if args.filter:
+            flags.append("--filter=" + args.filter)
+        return invoke(url, "clone", *flags, "--", url, args.directory).returncode
+
+    if args.unshallow:
+        flags.append("--unshallow")
+    if args.deepen:
+        flags.append(f"--deepen={args.deepen}")
+    if args.tags:
+        flags.append("--tags")
+    if args.prune:
+        flags.append("--prune")
+    specs = []
+    if args.branch:
+        check_branch(args.branch)
+        specs.append("refs/heads/" + args.branch)
+    if args.tag:
+        check_tag(args.tag)
+        specs.append(f"refs/tags/{args.tag}:refs/tags/{args.tag}")
+    if args.pr:
+        # PR 的头提交不覆盖本地分支，也不合并到工作区。
+        specs.append(f"+refs/pull/{args.pr}/head:refs/github/{args.remote}/pull/{args.pr}/head")
+    return invoke(url, "fetch", *flags, args.remote, *specs).returncode
 
 
 def read_sha(url, ref):
@@ -242,13 +317,37 @@ def main():
     bridge = commands.add_parser("relay")
     bridge.add_argument("service", choices=["git-upload-pack", "git-receive-pack"])
     bridge.add_argument("repo", type=repository)
-    ls = commands.add_parser("ls-remote")
+    named = argparse.ArgumentParser(add_help=False)
+    named.add_argument("--remote", default="origin", help="已配置的 GitHub 远端名")
+    ls = commands.add_parser("ls-remote", parents=[named])
     ls.add_argument("repo", nargs="?", type=repository)
+    for flag in ("heads", "tags", "refs", "symref"):
+        ls.add_argument("--" + flag, action="store_true")
+    ls.add_argument("--pattern", action="append", default=[])
     clone = commands.add_parser("clone")
     clone.add_argument("repo", type=repository)
     clone.add_argument("directory")
-    commands.add_parser("fetch")
-    commands.add_parser("pull").add_argument("branch")
+    clone.add_argument("-b", "--branch")
+    clone.add_argument("--depth", type=positive)
+    clone.add_argument("--filter", choices=("blob:none", "tree:0"))
+    for flag in ("no-tags", "single-branch", "bare", "no-checkout"):
+        clone.add_argument("--" + flag, action="store_true")
+    fetch = commands.add_parser("fetch", parents=[named])
+    fetch.add_argument("--prune", action="store_true")
+    depth = fetch.add_mutually_exclusive_group()
+    depth.add_argument("--depth", type=positive)
+    depth.add_argument("--deepen", type=positive)
+    depth.add_argument("--unshallow", action="store_true")
+    tags = fetch.add_mutually_exclusive_group()
+    tags.add_argument("--tags", action="store_true")
+    tags.add_argument("--no-tags", action="store_true")
+    selection = fetch.add_mutually_exclusive_group()
+    selection.add_argument("--branch")
+    selection.add_argument("--tag")
+    selection.add_argument("--pr", type=positive)
+    pull = commands.add_parser("pull", parents=[named])
+    pull.add_argument("branch")
+    pull.add_argument("--mode", choices=("ff-only", "merge", "rebase"), default="ff-only")
     publish = commands.add_parser("push")
     publish.add_argument("branch")
     for option in ("confirm-url", "confirm-sha", "expected-remote"):
@@ -258,19 +357,9 @@ def main():
         return relay(args.service, args.repo)
     if args.action == "push":
         return push(args)
-    if args.action in ("clone", "ls-remote"):
-        url = "git@github.com:" + args.repo.removesuffix(".git") + ".git" if args.repo else remote()
-        if args.action == "ls-remote":
-            return invoke(url, "ls-remote", url).returncode
-        return invoke(url, "clone", "--no-recurse-submodules", "--", url, args.directory).returncode
-    url = remote()
-    if args.action == "fetch":
-        return invoke(url, "fetch", "--no-recurse-submodules", "origin").returncode
-    check_branch(args.branch)
-    if git("branch", "--show-current") != args.branch:
-        raise ValueError("请先切换至同名本地分支")
-    return invoke(url, "pull", "--ff-only", "--no-recurse-submodules",
-                  "origin", "refs/heads/" + args.branch).returncode
+    if args.action == "ls-remote" and args.repo and args.remote != "origin":
+        parser.error("仓库和 --remote 只能指定一项")
+    return read_command(args)
 
 
 if __name__ == "__main__":

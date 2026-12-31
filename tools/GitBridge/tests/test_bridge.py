@@ -59,6 +59,11 @@ def git(*args):
     return subprocess.check_output(["git", *args], timeout=45).strip().decode()
 
 
+def cli(*args):
+    with patch.object(sys, "argv", ["bridge", *args]):
+        return bridge.main()
+
+
 @contextmanager
 def sandbox():
     """Git 拒绝引用后，其 Windows 子进程可能稍后才释放工作目录。"""
@@ -77,6 +82,31 @@ def sandbox():
 
 
 class BridgeTests(unittest.TestCase):
+    def test_github_read_options(self):
+        with sandbox() as root, chdir(root), patch.object(bridge, "HERE", Path(__file__).resolve()):
+            source = Path(root, "repo")
+            git("init", "-q", "-b", "main", source)
+            for label in ("first", "second"):
+                git("-C", source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "-c", "commit.gpgSign=false", "commit", "-qm", label, "--allow-empty")
+            git("-C", source, "tag", "release", "HEAD~1")
+            git("-C", source, "update-ref", "refs/pull/7/head", "HEAD")
+            with patch.dict(os.environ, {"TEST_BARE": str(source)}):
+                self.assertEqual(cli("clone", "test/repo", "client", "--depth", "1",
+                                     "--branch", "main", "--single-branch", "--no-tags"), 0)
+                with chdir("client"):
+                    self.assertEqual(git("rev-list", "--count", "HEAD"), "1")
+                    self.assertEqual(git("tag"), "")
+                    git("remote", "add", "other", "https://github.com/test/repo.git")
+                    git("update-ref", "refs/remotes/other/removed", "HEAD")
+                    self.assertEqual(cli("fetch", "--remote", "other", "--prune", "--unshallow", "--tags"), 0)
+                    self.assertEqual(git("for-each-ref", "refs/remotes/other/removed"), "")
+                    self.assertEqual(git("tag"), "release")
+                    self.assertEqual(git("rev-parse", "--is-shallow-repository"), "false")
+                    self.assertEqual(cli("fetch", "--pr", "7"), 0)
+                    self.assertEqual(git("rev-parse", "refs/github/origin/pull/7/head"),
+                                     git("rev-parse", "HEAD"))
+
     def test_exact_remote_ref(self):
         ref = "refs/heads/main"
         suffix = b"a" * 40 + b"\trefs/heads/archive/refs/heads/main\n"
