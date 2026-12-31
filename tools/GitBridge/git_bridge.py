@@ -27,20 +27,11 @@ sys.path.insert(0, str(HERE.parent))
 from git_route import github_repo, remote, repository
 
 
-def registration_path(script):
-    """原仓库升级时沿用已有任务标识。独立安装仍按实际安装路径区分。"""
-    if script.parent.parent.name == "git-solutions":
-        legacy = script.parents[2] / "ac_git-bridge" / "scripts"
-        if (legacy / "mynet.py").is_file() and not (legacy.parent / "SKILL.md").exists():
-            return legacy / script.name
-    return script
-
-
 SID = win32security.GetTokenInformation(
     win32security.OpenProcessToken(win32api.GetCurrentProcess(), 8), 1
 )[0]
 INSTALL_ID = hashlib.sha256(
-    (str(registration_path(HERE)).lower() + win32security.ConvertSidToStringSid(SID)).encode()
+    (str(HERE).lower() + win32security.ConvertSidToStringSid(SID)).encode()
 ).hexdigest()[:16]
 TASK = "AiCode-GitBridge-" + INSTALL_ID
 OWNER = "AiCode/ac_git-bridge/" + INSTALL_ID
