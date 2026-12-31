@@ -6,6 +6,7 @@ from multiprocessing.connection import PipeClient
 import re
 import sys
 import threading
+import time
 
 import paramiko
 
@@ -32,12 +33,26 @@ def request_command(request):
     return f"{match[1]} '{match[2]}/{match[3]}.git'"
 
 
-def transfer(pipe, channel):
+def transfer(pipe, channel, *, command=None, idle_seconds=300):
     """分开读写 SSH，持续排空 stderr，最后才读取远端退出码。"""
     lock = threading.Lock()
     failure = threading.Event()
+    finished = threading.Event()
+    expired = threading.Event()
+    last_io = time.monotonic()
+
+    def watchdog():
+        # 只限制双方均无进展的时间。SSH keepalive 不代表 Git 有数据进出。
+        while not finished.is_set():
+            remaining = idle_seconds - (time.monotonic() - last_io)
+            if remaining <= 0:
+                expired.set()
+                channel.close()
+                return
+            finished.wait(remaining)
 
     def upload():
+        nonlocal last_io
         try:
             while True:
                 data = pipe.recv_bytes(32768)
@@ -47,28 +62,41 @@ def transfer(pipe, channel):
                     pipe.recv_bytes(1)
                     raise OSError("上行结束后收到额外消息")
                 channel.sendall(data)
+                last_io = time.monotonic()
         except (EOFError, OSError, paramiko.SSHException):
             failure.set()
             channel.close()
 
     def download(reader, kind):
+        nonlocal last_io
         try:
             while data := reader(32768):
+                last_io = time.monotonic()
                 with lock:
                     pipe.send_bytes(kind + data)
         except (OSError, EOFError, paramiko.SSHException):
             failure.set()
             channel.close()
 
-    threading.Thread(target=upload, daemon=True).start()
-    errors = threading.Thread(target=download, args=(channel.recv_stderr, b"E"), daemon=True)
-    errors.start()
-    download(channel.recv, b"O")
-    errors.join()
-    if failure.is_set() or not channel.status_event.wait(30):
-        raise OSError("传输中断或未收到 SSH 退出状态")
-    status = channel.recv_exit_status()
-    return status if 0 <= status <= 255 else 1
+    threading.Thread(target=watchdog, daemon=True).start()
+    try:
+        if command:
+            if command.startswith("git-upload-pack "):
+                channel.set_environment_variable("GIT_PROTOCOL", "version=2")
+            channel.exec_command(command)
+        threading.Thread(target=upload, daemon=True).start()
+        errors = threading.Thread(target=download, args=(channel.recv_stderr, b"E"), daemon=True)
+        errors.start()
+        download(channel.recv, b"O")
+        errors.join()
+        if failure.is_set() or not channel.status_event.wait(30):
+            raise OSError("传输中断或未收到 SSH 退出状态")
+        status = channel.recv_exit_status()
+        return status if 0 <= status <= 255 else 1
+    finally:
+        finished.set()
+        if expired.is_set():
+            raise TimeoutError(f"Git 通道连续 {idle_seconds} 秒无数据，已关闭")
 
 
 def serve(pipe, key):
@@ -86,8 +114,7 @@ def serve(pipe, key):
             transport = client.get_transport()
             transport.set_keepalive(30)
             with transport.open_session(timeout=20) as channel:
-                channel.exec_command(command)
-                status = transfer(pipe, channel)
+                status = transfer(pipe, channel, command=command)
     except (ValueError, EOFError, OSError, paramiko.SSHException) as exc:
         pipe.send_bytes(f"E MyNet: {type(exc).__name__}: {exc}\n".encode("utf-8"))
         status = 1

@@ -44,11 +44,23 @@ class MyNetTests(unittest.TestCase):
         channel.recv_stderr.side_effect = [b"denied", b""]
         channel.recv_exit_status.return_value = 7
         try:
-            self.assertEqual(mynet.transfer(pipe, channel), 7)
+            self.assertEqual(mynet.transfer(pipe, channel, command="git-upload-pack 'user/a.git'"), 7)
+            channel.set_environment_variable.assert_called_once_with("GIT_PROTOCOL", "version=2")
             self.assertCountEqual([call.args[0] for call in pipe.send_bytes.call_args_list],
                                   [b"O\x00a", b"Edenied"])
         finally:
             stop.set()
+
+    def test_stalled_channel_closes_without_upgrading_receive_pack(self):
+        pipe, channel = Mock(), Mock()
+        closed = threading.Event()
+        channel.close.side_effect = closed.set
+        channel.recv.side_effect = lambda _: b"" if closed.wait(2) else self.fail("超时未关闭")
+        channel.recv_stderr.return_value = b""
+        pipe.recv_bytes.side_effect = lambda _: closed.wait(2) and b""
+        with self.assertRaises(TimeoutError):
+            mynet.transfer(pipe, channel, command="git-receive-pack 'user/a.git'", idle_seconds=.05)
+        channel.set_environment_variable.assert_not_called()
 
 
 if __name__ == "__main__":
