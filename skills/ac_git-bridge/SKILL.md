@@ -1,9 +1,9 @@
 ---
-name: git-solutions
-description: 执行 Git 克隆、同步、分支、标签、提交、推送、远端核验或排查 Git 故障时自动使用。实际目标为 GitHub 时走 GitBridge 和 MyNet，其他远端和本地操作用原生 Git。支持 GitHub PR 抓取、LFS 下载和公开 API 查询。
+name: ac_git-bridge
+description: 对 GitHub 远端执行克隆、同步、分支和标签推送、远端核验时使用。按 ac_work-with-me 的 Git 规则自动调用，也可由用户直接调用。通过 Windows 本机管道和独立 MyNet 传输，支持 GitHub PR 抓取、LFS 下载和公开 API 查询。
 ---
 
-# Git 操作与远端选择
+# GitHub 本地桥接
 
 只执行已授权的操作，遵守项目分支、提交和网络访问规则。普通代码阅读和讨论 Git 概念时无需加载。技能负责选择执行方式，不改写用户全局 Git 配置。
 

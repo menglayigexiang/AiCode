@@ -2,14 +2,14 @@
 
 ## GitBridge 和 MyNet
 
-运行脚本的源码在 `tools/GitBridge` 和 `tools/MyNet`。运行环境、安装与用户操作见 [git-solutions](../skills/git-solutions/SKILL.md)。只分发这个技能目录。原仓库 `skills/ac_git-bridge/scripts/mynet.py` 仅为已注册的旧计划任务转调新脚本，独立安装无需该文件。
+运行脚本的源码在 `tools/GitBridge` 和 `tools/MyNet`。完整运行环境、安装与操作说明见 [ac_git-bridge](../skills/ac_git-bridge/SKILL.md)。[ac_work-with-me](../skills/ac_work-with-me/SKILL.md) 负责指导 Agent 按实际目标选择传输方式。
 
 ```text
-git-solutions
+ac_work-with-me
 ├─ 本地操作 → 原生 Git
 └─ git_route.py 检查目标地址
    ├─ 其他远端 → 原生 Git
-   └─ GitHub → Git remote-ext ⇄ GitBridge ⇄ 本机命名管道 ⇄ MyNet ⇄ GitHub SSH
+   └─ GitHub → ac_git-bridge → Git remote-ext ⇄ GitBridge ⇄ 本机命名管道 ⇄ MyNet ⇄ GitHub SSH
                                   └─ 请求 Windows 任务计划程序启动本次 MyNet
 ```
 
