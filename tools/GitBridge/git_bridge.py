@@ -86,9 +86,10 @@ def launch_task(session):
     task.Run(session)
 
 
-def relay(service, repo):
+def relay(service, repo, write=None):
     """第一条消息传递服务与仓库。空消息只结束上行，下行继续读到退出状态。"""
-    if service != "github":
+    stream = service in ("git-upload-pack", "git-receive-pack")
+    if stream:
         for fd in (0, 1):
             msvcrt.setmode(fd, os.O_BINARY)
     session = secrets.token_hex(16)
@@ -106,7 +107,7 @@ def relay(service, repo):
             except (OSError, EOFError):
                 pipe.close()
 
-        if service != "github":
+        if stream:
             threading.Thread(target=upload, daemon=True).start()
         while True:
             frame = pipe.recv_bytes(65536)
@@ -114,6 +115,9 @@ def relay(service, repo):
                 return frame[1]
             if frame[:1] not in (b"O", b"E"):
                 raise ValueError("MyNet 返回未知消息")
+            if write is not None and frame[:1] == b"O":
+                write(frame[1:])
+                continue
             target = sys.stdout.buffer if frame[0] == ord("O") else sys.stderr.buffer
             target.write(frame[1:])
             target.flush()
@@ -456,6 +460,8 @@ def main():
     api.add_argument("--number", type=positive)
     api.add_argument("--page", type=positive)
     api.add_argument("--state", choices=("open", "closed", "all"))
+    lfs = commands.add_parser("lfs", parents=[named], help="检查 HEAD 的 LFS 指针和本地缓存")
+    lfs.add_argument("mode", choices=("list", "verify", "fetch"))
     ls = commands.add_parser("ls-remote", parents=[named])
     ls.add_argument("repo", nargs="?", type=repository)
     for flag in ("heads", "tags", "refs", "symref"):
@@ -506,6 +512,16 @@ def main():
     args = parser.parse_args()
     if args.action == "relay":
         return relay(args.service, args.repo)
+    if args.action == "lfs":
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import lfs_objects
+
+        def receive(oid, size, write):
+            repo = github_repo(remote(args.remote))
+            if relay("lfs", f"{repo} {oid} {size}", write):
+                raise RuntimeError(f"LFS 下载失败 {oid}")
+
+        return lfs_objects.inspect_head(args.mode, receive)
     if args.action == "github":
         if args.repo and args.remote != "origin":
             parser.error("仓库和 --remote 只能指定一项")

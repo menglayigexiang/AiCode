@@ -1,5 +1,6 @@
 """仅使用模拟通道，验证请求边界和管道异常断开。"""
 from pathlib import Path
+from io import BytesIO
 import sys
 import threading
 import unittest
@@ -10,6 +11,32 @@ import mynet
 
 
 class MyNetTests(unittest.TestCase):
+    def test_lfs_download_keeps_authorization_at_github(self):
+        pipe, transport = Mock(), Mock()
+        oid = "f" * 64
+        auth = {"href": "https://github.com/test/repo.git/info/lfs",
+                "header": {"Authorization": "test-only"}}
+        obj = {"oid": oid, "size": 5, "actions": {"download": {
+            "href": "https://objects.githubusercontent.com/test/asset?test=1"}}}
+        with patch.object(mynet.http.client, "HTTPSConnection") as factory:
+            batch, storage = Mock(), Mock()
+            factory.side_effect = [batch, storage]
+            channel = Mock()
+            session = unittest.mock.MagicMock()
+            session.__enter__.return_value = channel
+            transport.open_session.return_value = session
+            channel.makefile.return_value = BytesIO(mynet.json.dumps(auth).encode())
+            channel.recv_exit_status.return_value = 0
+            batch.getresponse.return_value.status = 200
+            batch.getresponse.return_value.read.return_value = mynet.json.dumps({"objects": [obj]}).encode()
+            storage.getresponse.return_value.status = 200
+            storage.getresponse.return_value.read.side_effect = [b"hello", b""]
+            mynet.lfs_download(pipe, transport, f"lfs test/repo.git {oid} 5".encode())
+            channel.exec_command.assert_called_once_with("git-lfs-authenticate test/repo.git download")
+            self.assertEqual(batch.request.call_args.args[-1]["Authorization"], "test-only")
+            storage.request.assert_called_once_with("GET", "/test/asset?test=1", headers={})
+            pipe.send_bytes.assert_called_once_with(b"Ohello")
+
     def test_public_github_routes(self):
         for args, suffix in (
             ("repo 0 1 open", ""), ("pulls 52 1 open", "/pulls/52"),

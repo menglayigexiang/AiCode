@@ -1,6 +1,7 @@
 """离线测试。通过本机管道把真实 Git 服务接到 MyNet 的通道接口。"""
 import argparse
 from contextlib import chdir, contextmanager
+import hashlib
 import os
 from pathlib import Path
 import secrets
@@ -15,6 +16,7 @@ from unittest.mock import patch
 TOOLS = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(TOOLS / "GitBridge"), str(TOOLS / "MyNet")]
 import git_bridge as bridge
+import lfs_objects
 import mynet
 
 
@@ -82,6 +84,40 @@ def sandbox():
 
 
 class BridgeTests(unittest.TestCase):
+    def test_lfs_verifies_before_cache_write(self):
+        with sandbox() as root, chdir(root):
+            git("init", "-q", "-b", "main")
+            data = os.urandom(80000)
+            oid = hashlib.sha256(data).hexdigest()
+            pointer = (f"version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\n"
+                       f"size {len(data)}\n").encode()
+            path = Path("example.bin")
+            path.write_bytes(pointer)
+            git("add", "example.bin")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                "-c", "commit.gpgSign=false", "commit", "-qm", "pointer")
+            self.assertEqual(list(lfs_objects.pointers()), [(path.name, oid, len(data))])
+            self.assertEqual(cli("lfs", "verify"), 1)
+            target = lfs_objects.cache_root() / oid[:2] / oid[2:4] / oid
+            with self.assertRaises(ValueError):
+                lfs_objects.inspect_head("fetch", lambda oid, size, write: write(data[::-1]))
+            self.assertFalse(target.exists())
+            self.assertEqual(list(target.parent.iterdir()), [])
+
+            def receive(oid, size, write):
+                write(data[:32768])
+                write(data[32768:])
+
+            self.assertEqual(lfs_objects.inspect_head("fetch", receive), 0)
+            self.assertEqual(cli("lfs", "verify"), 0)
+            self.assertEqual(path.read_bytes(), pointer)
+            target.write_bytes(b"corrupt")
+            self.assertEqual(lfs_objects.inspect_head("fetch", receive), 1)
+            self.assertEqual(target.read_bytes(), b"corrupt")
+            conflicting = [("a", oid, 7), ("b", oid, 9)]
+            with patch.object(lfs_objects, "pointers", return_value=conflicting), self.assertRaises(ValueError):
+                lfs_objects.inspect_head("verify")
+
     def test_submodule_pinned_commit(self):
         with sandbox() as root, chdir(root), patch.object(bridge, "HERE", Path(__file__).resolve()):
             sub = Path(root, "child")

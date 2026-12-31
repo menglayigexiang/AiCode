@@ -9,6 +9,7 @@ import re
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
 
 import paramiko
 
@@ -148,6 +149,68 @@ def public_query(pipe, request):
         connection.close()
 
 
+def lfs_json(stream):
+    """LFS 认证和批量响应只在 MyNet 内使用，禁止返回认证头或签名链接。"""
+    raw = stream.read(65537)
+    if len(raw) > 65536:
+        raise ValueError("LFS 响应过大")
+    return json.loads(raw)
+
+
+def lfs_download(pipe, transport, request):
+    """通过 GitHub SSH 取得本次下载授权，按 LFS Batch / Basic 规范取单个对象。"""
+    match = re.fullmatch(r"lfs ([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)\.git ([0-9a-f]{64}) ([0-9]{1,18})",
+                         request.decode("ascii"))
+    if not match or match[2] in (".", ".."):
+        raise ValueError("无效的 LFS 请求")
+    repo = f"{match[1]}/{match[2]}.git"
+    oid, size = match[3], int(match[4])
+    with transport.open_session(timeout=20) as channel:
+        channel.settimeout(30)
+        channel.exec_command(f"git-lfs-authenticate {repo} download")
+        with channel.makefile("rb") as reply:
+            auth = lfs_json(reply)
+        if not channel.status_event.wait(30) or channel.recv_exit_status():
+            raise OSError("LFS 认证失败")
+    endpoint = f"/{repo}/info/lfs"
+    if auth.get("href", "").rstrip("/").lower() != ("https://github.com" + endpoint).lower():
+        raise ValueError("不支持此 LFS 服务地址")
+    mime = "application/vnd.git-lfs+json"
+    headers = {"Accept": mime, "Content-Type": mime, "User-Agent": "AiCode-GitBridge",
+               "Authorization": auth["header"]["Authorization"]}
+    body = json.dumps({"operation": "download", "transfers": ["basic"],
+                       "objects": [{"oid": oid, "size": size}]})
+    conn = http.client.HTTPSConnection("github.com", timeout=30)
+    try:
+        conn.request("POST", endpoint + "/objects/batch", body, headers)
+        response = conn.getresponse()
+        if response.status != 200:
+            raise OSError("LFS 批量查询失败")
+        obj, = lfs_json(response)["objects"]
+    finally:
+        conn.close()
+    if obj["oid"] != oid or obj["size"] != size or "error" in obj:
+        raise ValueError("LFS 对象不可用")
+    action = obj["actions"]["download"]
+    url = urlsplit(action["href"])
+    if (url.scheme != "https" or url.port not in (None, 443) or url.username is not None
+            or not re.fullmatch(r"github\.com|[a-z0-9.-]+\.githubusercontent\.com|"
+                                r"github-cloud\.s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com", url.hostname or "")):
+        raise ValueError("不支持此 LFS 对象存储地址")
+    # 绝不将批量接口的授权头带到对象存储。
+    conn = http.client.HTTPSConnection(url.hostname, timeout=60)
+    try:
+        conn.request("GET", url.path + ("?" + url.query if url.query else ""),
+                     headers=action.get("header", {}))
+        response = conn.getresponse()
+        if response.status != 200:
+            raise OSError("LFS 对象下载失败")
+        while data := response.read(32768):
+            pipe.send_bytes(b"O" + data)
+    finally:
+        conn.close()
+
+
 def serve(pipe, key):
     try:
         if not pipe.poll(15):
@@ -157,7 +220,8 @@ def serve(pipe, key):
             public_query(pipe, request)
             pipe.send_bytes(b"X\x00")
             return 0
-        command = request_command(request)
+        lfs = request.startswith(b"lfs ")
+        command = None if lfs else request_command(request)
         with paramiko.SSHClient() as client:
             client.set_missing_host_key_policy(GitHubKey())
             client.connect(
@@ -167,8 +231,16 @@ def serve(pipe, key):
             )
             transport = client.get_transport()
             transport.set_keepalive(30)
-            with transport.open_session(timeout=20) as channel:
-                status = transfer(pipe, channel, command=command)
+            if lfs:
+                try:
+                    lfs_download(pipe, transport, request)
+                except (ValueError, TypeError, KeyError, AttributeError, OSError,
+                        http.client.HTTPException, paramiko.SSHException):
+                    raise OSError("GitHub LFS 下载失败，请检查读权限、对象及存储服务") from None
+                status = 0
+            else:
+                with transport.open_session(timeout=20) as channel:
+                    status = transfer(pipe, channel, command=command)
     except (ValueError, EOFError, OSError, http.client.HTTPException, paramiko.SSHException) as exc:
         pipe.send_bytes(f"E MyNet: {type(exc).__name__}: {exc}\n".encode("utf-8"))
         status = 1
