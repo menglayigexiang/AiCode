@@ -1,0 +1,149 @@
+"""离线测试。通过本机管道把真实 Git 服务接到 MyNet 的通道接口。"""
+import argparse
+from contextlib import chdir
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+TOOLS = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(TOOLS / "GitBridge"), str(TOOLS / "MyNet")]
+import git_bridge as bridge
+import mynet
+
+
+class LocalChannel:
+    def __init__(self, service):
+        self.proc = subprocess.Popen(
+            ["git", service.removeprefix("git-"), os.environ["TEST_BARE"]],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        self.recv = self.proc.stdout.read
+        self.recv_stderr = self.proc.stderr.read
+        self.status_event = threading.Event()
+        self.status_event.set()
+
+    def sendall(self, data):
+        while data:
+            data = data[self.proc.stdin.write(data):]
+
+    def shutdown_write(self):
+        self.proc.stdin.close()
+
+    def close(self):
+        self.proc.stdin.close()
+        if self.proc.poll() is None:
+            self.proc.terminate()
+
+    def recv_exit_status(self):
+        return self.proc.wait(timeout=10)
+
+
+def local_worker(session):
+    with mynet.PipeClient(r"\\.\pipe\AiCode-GitBridge-" + session) as pipe:
+        command = mynet.request_command(pipe.recv_bytes(512))
+        channel = LocalChannel(command.split()[0])
+        with channel.proc:
+            status = mynet.transfer(pipe, channel)
+            pipe.send_bytes(b"X" + bytes([status]))
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], timeout=45).strip().decode()
+
+
+class BridgeTests(unittest.TestCase):
+    def test_pre_push_rejects_intervening_fast_forward(self):
+        ref, sha, old = "refs/heads/main", "1"*40, "2"*40
+        line = f"HEAD {sha} {ref} {old}\n".encode()
+        bridge.guard_update([line], ref, sha, old)
+        for lines in ([line, line], [line.replace(old.encode(), b"3"*40)], []):
+            with self.assertRaises(ValueError):
+                bridge.guard_update(lines, ref, sha, old)
+
+    def test_pipe_acl_is_current_user_only(self):
+        w = bridge.win32security
+        with bridge.create_pipe(secrets.token_hex(16)) as pipe:
+            info = w.GetSecurityInfo(pipe.fileno(), w.SE_KERNEL_OBJECT, w.DACL_SECURITY_INFORMATION)
+            acl = info.GetSecurityDescriptorDacl()
+            self.assertEqual(acl.GetAceCount(), 1)
+            self.assertEqual(acl.GetAce(0)[2], bridge.SID)
+
+    def test_missing_worker_times_out(self):
+        session = secrets.token_hex(16)
+        with bridge.create_pipe(session) as pipe, self.assertRaises(TimeoutError):
+            bridge.connect_worker(pipe, session, lambda _: None, 30)
+
+    def test_untrusted_destination(self):
+        for url in ("git@example.org:user/repo", "ext::cmd", "git@github.com:user/repo x",
+                    "https://token@github.com/user/repo", "git@github.com:../repo"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                bridge.transport(url)
+
+    def test_push_rejects_changed_tip_and_mismatch(self):
+        args = argparse.Namespace(branch="main", confirm_sha="1" * 40,
+                                  confirm_url="git@github.com:user/repo", expected_remote="missing")
+        with patch.object(bridge, "check_branch"), patch.object(bridge, "git", return_value="1"*40), \
+             patch.object(bridge, "remote", return_value=args.confirm_url), \
+             patch.object(bridge, "read_sha", return_value="2"*40), patch.object(bridge, "invoke") as run:
+            with self.assertRaises(ValueError):
+                bridge.push(args)
+            args.confirm_sha = "3"*40
+            with self.assertRaises(ValueError):
+                bridge.push(args)
+            run.assert_not_called()
+
+    def test_pack_round_trip(self):
+        with tempfile.TemporaryDirectory(prefix="git bridge ") as root:
+            bare = Path(root, "server.git")
+            source = Path(root, "source")
+            target = Path(root, "target")
+            git("init", "-q", "--bare", "-b", "main", bare)
+            git("init", "-q", "-b", "main", source)
+            content = os.urandom(1024 * 1024) + b"\x00\r\n\x1a\xff"
+            (source / "data.bin").write_bytes(content)
+            git("-C", source, "add", "data.bin")
+            git("-C", source, "-c", "user.name=BridgeTest", "-c", "user.email=test@example.invalid",
+                "-c", "commit.gpgSign=false", "commit", "-qm", "binary")
+            url = "git@github.com:test/repo.git"
+            git("-C", source, "remote", "add", "origin", url)
+            tip = git("-C", source, "rev-parse", "HEAD")
+            args = argparse.Namespace(branch="main", confirm_sha=tip, confirm_url=url,
+                                      expected_remote="missing")
+            with patch.dict(os.environ, {"TEST_BARE": str(bare), "GIT_ALLOW_PROTOCOL": "ext"}), \
+                 patch.object(bridge, "HERE", Path(__file__).resolve()):
+                with chdir(source):
+                    self.assertEqual(bridge.push(args), 0)
+                    git("-c", "user.name=BridgeTest", "-c", "user.email=test@example.invalid",
+                        "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-qm", "advance")
+                    args.confirm_sha = git("rev-parse", "HEAD")
+                    # 模拟预检后有人已创建目标分支。即使符合快进关系，也不发送。
+                    with patch.object(bridge, "read_sha", side_effect=["missing", tip]):
+                        with self.assertRaisesRegex(RuntimeError, "回读"):
+                            bridge.push(args)
+                    self.assertEqual(git("-C", bare, "rev-parse", "HEAD"), tip)
+                    args.expected_remote = tip
+                    self.assertEqual(bridge.push(args), 0)
+                subprocess.run([*bridge.transport(url), "clone", url, target],
+                               cwd=root, check=True, timeout=60)
+                self.assertEqual(git("-C", target, "remote", "get-url", "origin"), url)
+                self.assertEqual((target / "data.bin").read_bytes(), content)
+                self.assertEqual(git("-C", source, "rev-parse", "HEAD"), git("-C", bare, "rev-parse", "HEAD"))
+                git("-C", target, "fsck", "--strict")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["check-update"]:
+        sys.exit(bridge.main())
+    if sys.argv[1:2] == ["relay"]:
+        bridge.launch_task = lambda session: threading.Thread(
+            target=local_worker, args=(session,), daemon=True
+        ).start()
+        sys.exit(bridge.main())
+    unittest.main()
