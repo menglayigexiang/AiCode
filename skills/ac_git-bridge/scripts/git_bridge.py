@@ -242,75 +242,157 @@ def read_command(args):
     return invoke(url, "fetch", *flags, args.remote, *specs).returncode
 
 
-def read_sha(url, ref):
+def read_refs(url, refs):
     """ls-remote 的模式也匹配路径后缀，只有完整引用名一致才算命中。"""
-    result = invoke(url, "ls-remote", "--refs", url, ref, capture=True)
+    result = invoke(url, "ls-remote", "--refs", url, *refs, capture=True)
     if result.returncode:
         raise RuntimeError("无法核实远端 SHA")
-    found = None
+    found = dict.fromkeys(refs, "missing")
+    requested = {ref.encode("utf-8"): ref for ref in refs}
     for line in result.stdout.splitlines():
         oid, sep, name = line.partition(b"\t")
         if not sep or not re.fullmatch(rb"[0-9a-f]{40}", oid):
             raise RuntimeError("远端引用格式异常")
-        if name == ref.encode("utf-8"):
-            if found is not None:
+        if name in requested:
+            ref = requested[name]
+            if found[ref] != "missing":
                 raise RuntimeError("远端返回重复引用")
-            found = oid.decode("ascii")
-    return found or "missing"
+            found[ref] = oid.decode("ascii")
+    return found
 
 
-def guard_update(lines, ref, sha, before):
-    """用 Git 本次实际接收的旧值校验更新，保留原有 pre-push 钩子。"""
-    expected = "0" * 40 if before == "missing" else before
-    changes = [line.decode("utf-8").split() for line in lines]
-    if len(changes) != 1 or changes[0][1:] != [sha, ref, expected]:
-        raise ValueError("实际推送分支或 SHA 与确认值不符，已停止")
+def read_sha(url, ref):
+    return read_refs(url, [ref])[ref]
 
 
-def push_guard(ref, sha, before):
+def guard_update(lines, *fields):
+    """核对 Git 实际收到的全部更新，禁止遗漏、多发、重复和预检后变化。"""
+    expected = []
+    zero = "0" * 40
+    for ref, sha, before in zip(*[iter(fields)] * 3, strict=True):
+        expected.append((zero if sha == "missing" else sha, ref, zero if before == "missing" else before))
+    changes = [tuple(line.decode("utf-8").rstrip("\r\n").split(" ")[1:]) for line in lines]
+    if not expected or sorted(changes) != sorted(expected):
+        raise ValueError("实际推送引用或 SHA 与确认值不符，已停止")
+
+
+def push_guard(updates):
+    """附加单次检查，保留仓库已有的钩子。"""
     name = "aicode-check-" + secrets.token_hex(8)
+    fields = [value for update in updates for value in update]
     command = shlex.join([Path(sys.executable).as_posix(), "-I", "-B",
-                          HERE.as_posix(), "check-update", ref, sha, before])
+                          HERE.as_posix(), "check-update", *fields, "--"])
     options = ["-c", f"hook.{name}.event=pre-push", "-c", f"hook.{name}.command={command}"]
     if name not in git(*options, "hook", "list", "pre-push").splitlines():
         raise RuntimeError("需要支持并启用配置式 pre-push 钩子的 Git")
     return options
 
 
-def push(args):
-    check_branch(args.branch)
-    url = remote(push=True)
-    ref = "refs/heads/" + args.branch
-    sha = args.confirm_sha
+def confirmed_update(kind, name, sha, old):
+    """返回完整引用、本地确认值和远端确认值。标签使用标签对象本身的 SHA。"""
+    if kind == "tag":
+        check_tag(name)
+        ref = "refs/tags/" + name
+    else:
+        check_branch(name)
+        ref = "refs/heads/" + name
+    if old != "missing" and not re.fullmatch("[0-9a-f]{40}", old):
+        raise ValueError("远端 SHA 必须是完整的小写 SHA 或 missing")
     if not re.fullmatch("[0-9a-f]{40}", sha) or git("rev-parse", "--verify", ref) != sha:
-        raise ValueError("本地分支与确认 SHA 不一致")
-    if url != args.confirm_url or url != remote():
+        raise ValueError("本地引用与确认 SHA 不一致")
+    return ref, sha, old
+
+
+def verified_push(url, name, updates):
+    """多目标只执行一次原子推送。失败后只核实状态，不自动重发。"""
+    if url != remote(name, push=True) or url != remote(name):
         raise ValueError("读取、推送地址或确认地址不一致")
-    before = read_sha(url, ref)
-    if before == sha:
-        print("PUSH_VERIFIED", ref, sha)
-        return 0
-    if before != args.expected_remote:
-        raise ValueError("远端已变化，请重新确认")
-    if before != "missing":
-        subprocess.run(["git", "merge-base", "--is-ancestor", before, sha], check=True)
-    if git("rev-parse", "--verify", ref) != sha:
-        raise ValueError("预检期间本地分支发生变化，请重新确认")
-    # 使用具名远端，让 Git 按其 fetch 映射维护远端跟踪分支。
-    result = invoke(url, *push_guard(ref, sha, before), "-c", "push.followTags=false",
-                    "-c", "remote.origin.mirror=false",
-                    "push", "--recurse-submodules=no", "origin", f"{sha}:{ref}")
-    if read_sha(url, ref) != sha:
-        raise RuntimeError("推送未通过回读校验，请勿自动重试")
-    print("PUSH_VERIFIED", ref, sha)
-    if result.returncode:
-        print("推送命令异常，但目标 SHA 已回读一致", file=sys.stderr)
+    if len({ref for ref, _, _ in updates}) != len(updates):
+        raise ValueError("不能重复指定同一目标")
+    refs = [ref for ref, _, _ in updates]
+    current = read_refs(url, refs)
+    pending = []
+    for ref, sha, old in updates:
+        before = current[ref]
+        if before == sha:
+            continue
+        if before != old:
+            raise ValueError(f"{ref} 已变化，请重新确认")
+        if sha != "missing" and old != "missing":
+            if ref.startswith("refs/tags/"):
+                raise ValueError("禁止覆盖已发布的标签")
+            subprocess.run(["git", "merge-base", "--is-ancestor", old, sha], check=True)
+        pending.append((ref, sha, old))
+    if pending:
+        if len(pending) != len(updates):
+            raise ValueError("部分目标已同步，请重新确认剩余目标")
+        for ref, sha, _ in pending:
+            if sha != "missing" and git("rev-parse", "--verify", ref) != sha:
+                raise ValueError("预检期间本地引用发生变化，请重新确认")
+        if remote(name, push=True) != url or remote(name) != url:
+            raise ValueError("预检期间远端地址已变化")
+        specs = [("" if sha == "missing" else sha) + ":" + ref for ref, sha, _ in pending]
+        atomic = ["--atomic"] if len(specs) > 1 else []
+        # 使用具名远端，让 Git 按其 fetch 映射维护远端跟踪分支。
+        result = invoke(url, *push_guard(pending), "-c", "push.followTags=false",
+                        "-c", f"remote.{name}.mirror=false", "push", *atomic,
+                        "--recurse-submodules=no", name, *specs)
+        observed = read_refs(url, refs)
+        if any(observed[ref] != sha for ref, sha, _ in pending):
+            raise RuntimeError(f"推送未通过回读校验，请勿自动重试。远端实际值 {observed}")
+        if result.returncode:
+            print("推送命令异常，但目标 SHA 已回读一致", file=sys.stderr)
+    for ref, sha, _ in updates:
+        print("DELETE_VERIFIED" if sha == "missing" else "PUSH_VERIFIED", ref, sha)
+
+
+def push(args):
+    kind = "tag" if args.action == "push-tag" else "branch"
+    updates = [confirmed_update(kind, args.branch, args.confirm_sha, args.expected_remote)]
+    for extra_kind, values in (("branch", args.also_branch), ("tag", args.also_tag)):
+        updates.extend(confirmed_update(extra_kind, *item) for item in values)
+    verified_push(args.confirm_url, args.remote, updates)
+    if args.set_upstream:
+        tracking = f"refs/remotes/{args.remote}/{args.branch}"
+        if git("rev-parse", "--verify", tracking) != args.confirm_sha:
+            raise RuntimeError("推送已验证，但跟踪引用未同步，请先 fetch，勿重推")
+        subprocess.run(["git", "branch", "--set-upstream-to=" + tracking, args.branch], check=True)
+    return 0
+
+
+def delete_ref(args):
+    """单独授权的删除只针对已核实的旧值，分支还需已合并到远端默认分支。"""
+    ref, old = args.confirm_delete, args.expected_remote
+    if not re.fullmatch("[0-9a-f]{40}", old):
+        raise ValueError("删除前需确认完整的远端 SHA")
+    if args.confirm_url != remote(args.remote, push=True) or args.confirm_url != remote(args.remote):
+        raise ValueError("读取、推送地址或确认地址不一致")
+    if ref.startswith("refs/heads/"):
+        check_branch(ref.removeprefix("refs/heads/"))
+        result = invoke(args.confirm_url, "ls-remote", "--symref", args.confirm_url, "HEAD", capture=True)
+        result.check_returncode()
+        heads = [line[5:-5] for line in result.stdout.decode().splitlines()
+                 if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD")]
+        if len(heads) != 1 or ref in (heads[0], "refs/heads/main", "refs/heads/master"):
+            raise ValueError("禁止删除主分支或无法确定默认分支")
+        base = read_sha(args.confirm_url, heads[0])
+        if base == "missing":
+            raise ValueError("远端默认分支不存在")
+        subprocess.run(["git", "merge-base", "--is-ancestor", old, base], check=True)
+    elif ref.startswith("refs/tags/"):
+        check_tag(ref.removeprefix("refs/tags/"))
+    else:
+        raise ValueError("请明确指定 refs/heads/ 或 refs/tags/ 下的单一完整引用")
+    verified_push(args.confirm_url, args.remote, [(ref, "missing", old)])
     return 0
 
 
 def main():
     if sys.argv[1:2] == ["check-update"]:
-        guard_update(sys.stdin.buffer, *sys.argv[2:5])
+        # Git 会追加远端名和实际传输地址，它们不属于引用三元组。
+        if len(sys.argv) < 8 or sys.argv[-3] != "--":
+            raise ValueError("缺少推送检查参数")
+        guard_update(sys.stdin.buffer, *sys.argv[2:-3])
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -348,14 +430,27 @@ def main():
     pull = commands.add_parser("pull", parents=[named])
     pull.add_argument("branch")
     pull.add_argument("--mode", choices=("ff-only", "merge", "rebase"), default="ff-only")
-    publish = commands.add_parser("push")
-    publish.add_argument("branch")
-    for option in ("confirm-url", "confirm-sha", "expected-remote"):
-        publish.add_argument("--" + option, required=True)
+    writing = argparse.ArgumentParser(add_help=False, parents=[named])
+    writing.add_argument("--confirm-url", required=True)
+    writing.add_argument("--expected-remote", required=True)
+    for verb in ("push", "push-tag"):
+        publish = commands.add_parser(verb, parents=[writing])
+        publish.add_argument("branch", metavar="NAME")
+        publish.add_argument("--confirm-sha", required=True)
+        publish.set_defaults(set_upstream=False)
+        if verb == "push":
+            publish.add_argument("-u", "--set-upstream", action="store_true")
+        for kind in ("branch", "tag"):
+            publish.add_argument(f"--also-{kind}", action="append", nargs=3, default=[],
+                                 metavar=("NAME", "LOCAL_SHA", "REMOTE_SHA"))
+    delete = commands.add_parser("delete-ref", parents=[writing])
+    delete.add_argument("--confirm-delete", required=True)
     args = parser.parse_args()
     if args.action == "relay":
         return relay(args.service, args.repo)
-    if args.action == "push":
+    if args.action == "delete-ref":
+        return delete_ref(args)
+    if args.action in ("push", "push-tag"):
         return push(args)
     if args.action == "ls-remote" and args.repo and args.remote != "origin":
         parser.error("仓库和 --remote 只能指定一项")

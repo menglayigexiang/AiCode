@@ -82,6 +82,35 @@ def sandbox():
 
 
 class BridgeTests(unittest.TestCase):
+    def test_atomic_publish_and_confirmed_cleanup(self):
+        with sandbox() as root, chdir(root), patch.object(bridge, "HERE", Path(__file__).resolve()):
+            bare = Path(root, "remote.git")
+            git("init", "-q", "--bare", "-b", "main", bare)
+            git("init", "-q", "-b", "main", "client")
+            with chdir("client"), patch.dict(os.environ, {"TEST_BARE": str(bare)}):
+                url = "git@github.com:test/repo.git"
+                git("remote", "add", "github", url)
+                git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "-c", "commit.gpgSign=false", "commit", "-qm", "one", "--allow-empty")
+                git("branch", "feature")
+                git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "-c", "tag.gpgSign=false", "tag", "-a", "v1", "-m", "first")
+                tip = git("rev-parse", "HEAD")
+                tag = git("rev-parse", "refs/tags/v1")
+                common = ["--remote", "github", "--confirm-url", url]
+                self.assertEqual(cli("push", "main", *common, "--confirm-sha", tip,
+                                     "--expected-remote", "missing", "--also-branch", "feature",
+                                     tip, "missing", "--also-tag", "v1", tag, "missing"), 0)
+                self.assertEqual(git("-C", bare, "rev-parse", "refs/tags/v1"), tag)
+                for ref, old in [("refs/tags/v1", tag), ("refs/heads/feature", tip)]:
+                    self.assertEqual(cli("delete-ref", *common, "--confirm-delete", ref,
+                                         "--expected-remote", old), 0)
+                    self.assertEqual(git("-C", bare, "for-each-ref", ref), "")
+                with self.assertRaises(ValueError):
+                    cli("delete-ref", *common, "--confirm-delete", "refs/heads/main",
+                        "--expected-remote", tip)
+                self.assertEqual(git("-C", bare, "rev-parse", "refs/heads/main"), tip)
+
     def test_github_read_options(self):
         with sandbox() as root, chdir(root), patch.object(bridge, "HERE", Path(__file__).resolve()):
             source = Path(root, "repo")
@@ -150,11 +179,13 @@ class BridgeTests(unittest.TestCase):
                 bridge.transport(url)
 
     def test_push_rejects_changed_tip_and_mismatch(self):
-        args = argparse.Namespace(branch="main", confirm_sha="1" * 40,
+        args = argparse.Namespace(action="push", remote="origin", also_branch=[], also_tag=[],
+                                  branch="main", confirm_sha="1" * 40,
                                   confirm_url="git@github.com:user/repo", expected_remote="missing")
         with patch.object(bridge, "check_branch"), patch.object(bridge, "git", return_value="1"*40), \
              patch.object(bridge, "remote", return_value=args.confirm_url), \
-             patch.object(bridge, "read_sha", return_value="2"*40), patch.object(bridge, "invoke") as run:
+             patch.object(bridge, "read_refs", return_value={"refs/heads/main": "2"*40}), \
+             patch.object(bridge, "invoke") as run:
             with self.assertRaises(ValueError):
                 bridge.push(args)
             args.confirm_sha = "3"*40
@@ -177,17 +208,20 @@ class BridgeTests(unittest.TestCase):
             url = "git@github.com:test/repo.git"
             git("-C", source, "remote", "add", "origin", url)
             tip = git("-C", source, "rev-parse", "HEAD")
-            args = argparse.Namespace(branch="main", confirm_sha=tip, confirm_url=url,
+            args = argparse.Namespace(action="push", remote="origin", also_branch=[], also_tag=[],
+                                      set_upstream=True, branch="main", confirm_sha=tip, confirm_url=url,
                                       expected_remote="missing")
             with patch.dict(os.environ, {"TEST_BARE": str(bare), "GIT_ALLOW_PROTOCOL": "ext"}), \
                  patch.object(bridge, "HERE", Path(__file__).resolve()):
                 with chdir(source):
                     self.assertEqual(bridge.push(args), 0)
+                    self.assertEqual(git("rev-parse", "--abbrev-ref", "@{upstream}"), "origin/main")
                     git("-c", "user.name=BridgeTest", "-c", "user.email=test@example.invalid",
                         "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-qm", "advance")
                     args.confirm_sha = git("rev-parse", "HEAD")
                     # 模拟预检后有人已创建目标分支。即使符合快进关系，也不发送。
-                    with patch.object(bridge, "read_sha", side_effect=["missing", tip]):
+                    states = [{"refs/heads/main": value} for value in ("missing", tip)]
+                    with patch.object(bridge, "read_refs", side_effect=states):
                         with self.assertRaisesRegex(RuntimeError, "回读"):
                             bridge.push(args)
                     self.assertEqual(git("-C", bare, "rev-parse", "HEAD"), tip)
@@ -213,8 +247,8 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["check-update"]:
         try:
             sys.exit(bridge.main())
-        except ValueError:
-            sys.exit("pre-push: rejected unexpected update")
+        except ValueError as exc:
+            sys.exit(f"pre-push: {exc}")
     if sys.argv[1:2] == ["relay"]:
         bridge.launch_task = lambda session: threading.Thread(
             target=local_worker, args=(session,), daemon=True
