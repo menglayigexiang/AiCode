@@ -130,7 +130,8 @@ def repository(value):
 
 
 def git(*args):
-    return subprocess.check_output(["git", *args], text=True, encoding="utf-8").strip()
+    # 本地预检不能触发部分克隆的隐式联网，缺少对象时由调用方显式 fetch。
+    return subprocess.check_output(["git", "--no-lazy-fetch", *args], text=True, encoding="utf-8").strip()
 
 
 def remote(name="origin", push=False):
@@ -145,7 +146,8 @@ def remote(name="origin", push=False):
 
 def github_repo(url):
     match = re.fullmatch(
-        rf"(?:git@github\.com:|ssh://git@github\.com/|ssh://git@ssh\.github\.com:443/|https://github\.com/)({REPO})",
+        rf"(?ai:git@github\.com:|ssh://git@github\.com(?::22)?/|"
+        rf"ssh://git@ssh\.github\.com:443/|https://github\.com(?::443)?/)({REPO})/?",
         url,
     )
     if not match:
@@ -225,7 +227,8 @@ def read_command(args):
             flags.append("--bare")
         if args.filter:
             flags.append("--filter=" + args.filter)
-        return invoke(url, "clone", *flags, "--", url, args.directory).returncode
+        # 保证后续默认远端与子模块校验一致，不受 clone.defaultRemoteName 影响。
+        return invoke(url, "clone", "--origin=origin", *flags, "--", url, args.directory).returncode
 
     if args.unshallow:
         flags.append("--unshallow")
@@ -247,6 +250,16 @@ def read_command(args):
     if args.pr:
         # PR 的头提交不覆盖本地分支，也不合并到工作区。
         specs.append(f"+refs/pull/{args.pr}/head:refs/github/{args.remote}/pull/{args.pr}/head")
+    if (args.refetch and (args.unshallow or args.deepen or args.depth)
+            and git("rev-parse", "--is-shallow-repository") == "true"):
+        # 加深时服务端可能把原浅边界当作已有对象，先补齐该边界内选定历史的内容。
+        # 指定单一来源时先只写对象。否则沿用具名远端的完整映射（可能含通配和排除规则）。
+        sources = (["--refmap=", url, specs[0].lstrip("+").split(":", 1)[0]]
+                   if specs else [args.remote])
+        first = invoke(url, "fetch", "--refetch", "--no-filter", "--no-tags", "--no-prune",
+                       "--no-write-fetch-head", "--no-recurse-submodules", *sources)
+        if first.returncode:
+            return first.returncode
     return invoke(url, "fetch", *flags, args.remote, *specs).returncode
 
 
@@ -376,7 +389,7 @@ def verified_push(url, name, updates):
         if sha != "missing" and old != "missing":
             if ref.startswith("refs/tags/"):
                 raise ValueError("禁止覆盖已发布的标签")
-            subprocess.run(["git", "merge-base", "--is-ancestor", old, sha], check=True)
+            subprocess.run(["git", "--no-lazy-fetch", "merge-base", "--is-ancestor", old, sha], check=True)
         pending.append((ref, sha, old))
     if pending:
         if len(pending) != len(updates):
@@ -433,7 +446,7 @@ def delete_ref(args):
         base = read_sha(args.confirm_url, heads[0])
         if base == "missing":
             raise ValueError("远端默认分支不存在")
-        subprocess.run(["git", "merge-base", "--is-ancestor", old, base], check=True)
+        subprocess.run(["git", "--no-lazy-fetch", "merge-base", "--is-ancestor", old, base], check=True)
     elif ref.startswith("refs/tags/"):
         check_tag(ref.removeprefix("refs/tags/"))
     else:

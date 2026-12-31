@@ -179,12 +179,17 @@ class BridgeTests(unittest.TestCase):
             git("-C", source, "tag", "release", "HEAD~1")
             git("-C", source, "branch", "work")
             git("-C", source, "update-ref", "refs/pull/7/head", "HEAD")
-            with patch.dict(os.environ, {"TEST_BARE": str(source)}):
+            with patch.dict(os.environ, {"TEST_BARE": str(source), "GIT_CONFIG_COUNT": "1",
+                                         "GIT_CONFIG_KEY_0": "clone.defaultRemoteName",
+                                         "GIT_CONFIG_VALUE_0": "upstream"}):
                 self.assertEqual(cli("clone", "test/repo", "client", "--depth", "1",
                                      "--branch", "main", "--single-branch", "--no-tags"), 0)
                 with chdir("client"):
+                    self.assertEqual(git("remote"), "origin")
                     self.assertEqual(git("rev-list", "--count", "HEAD"), "1")
                     self.assertEqual(git("tag"), "")
+                    self.assertEqual(cli("fetch", "--deepen", "1"), 0)
+                    self.assertEqual(git("rev-list", "--count", "HEAD"), "2")
                     self.assertEqual(cli("fetch", "--branch", "work", "--refetch"), 0)
                     self.assertEqual(git("rev-parse", "refs/remotes/origin/work"), git("rev-parse", "HEAD"))
                     git("remote", "add", "other", "https://github.com/test/repo.git")
@@ -196,6 +201,71 @@ class BridgeTests(unittest.TestCase):
                     self.assertEqual(cli("fetch", "--pr", "7"), 0)
                     self.assertEqual(git("rev-parse", "refs/github/origin/pull/7/head"),
                                      git("rev-parse", "HEAD"))
+                self.assertEqual(cli("clone", "test/repo", "bare", "--bare"), 0)
+                self.assertEqual(git("-C", "bare", "rev-parse", "--is-bare-repository"), "true")
+                self.assertEqual(git("-C", "bare", "rev-parse", "HEAD"), git("-C", source, "rev-parse", "HEAD"))
+
+    def test_refetch_shallow_partial_clone_over_second_remote(self):
+        with sandbox() as root, chdir(root), patch.object(bridge, "HERE", Path(__file__).resolve()), \
+             patch.dict(os.environ, {"TEST_BARE": str(Path(root, "source"))}):
+            git("init", "-q", "-b", "main", "source")
+            git("-C", "source", "config", "uploadpack.allowFilter", "true")
+            git("-C", "source", "config", "uploadpack.allowAnySHA1InWant", "true")
+            for rev in ("first", "second"):
+                Path("source", rev).write_bytes(os.urandom(4096))
+                git("-C", "source", "add", rev)
+                git("-C", "source", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "-c", "commit.gpgSign=false", "commit", "-qm", rev)
+            self.assertEqual(cli("clone", "test/repo", "client", "--filter", "blob:none",
+                                 "--no-checkout", "--depth", "1"), 0)
+            with chdir("client"):
+                def missing():
+                    return git("--no-lazy-fetch", "rev-list", "--objects", "--all", "--missing=print").count("?")
+
+                self.assertEqual(missing(), 2)
+                git("remote", "add", "web", "https://GitHub.com/test/repo.git/")
+                self.assertEqual(cli("fetch", "--remote", "web", "--branch", "main", "--refetch",
+                                     "--unshallow"), 0)
+                self.assertEqual(missing(), 0)
+                self.assertEqual(git("rev-list", "--count", "HEAD"), "2")
+                git("--no-lazy-fetch", "fsck", "--strict")
+
+    def test_pull_modes(self):
+        identity = {"GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
+                    "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid"}
+        with sandbox() as root, chdir(root), patch.object(bridge, "HERE", Path(__file__).resolve()), \
+             patch.dict(os.environ, {**identity, "TEST_BARE": str(Path(root, "source"))}):
+            git("init", "-q", "-b", "main", "source")
+
+            def commit(where, message):
+                git("-C", where, "-c", "commit.gpgSign=false", "commit", "-qm", message, "--allow-empty")
+                return git("-C", where, "rev-parse", "HEAD")
+
+            commit("source", "base")
+            self.assertEqual(cli("clone", "test/repo", "client"), 0)
+            with chdir("client"):
+                git("config", "commit.gpgSign", "false")
+                tip = commit("../source", "advance")
+                self.assertEqual(cli("pull", "main"), 0)
+                self.assertEqual(git("rev-parse", "HEAD"), tip)
+                local = commit(".", "local")
+                upstream = commit("../source", "parallel")
+                self.assertNotEqual(cli("pull", "main"), 0)
+                self.assertEqual(git("rev-parse", "HEAD"), local)
+                self.assertEqual(cli("pull", "main", "--mode", "merge"), 0)
+                self.assertEqual(git("log", "-1", "--format=%P"), f"{local} {upstream}")
+                git("switch", "-q", "-c", "work", local)
+                git("-C", "../source", "branch", "work")
+                self.assertEqual(cli("pull", "work", "--mode", "rebase"), 0)
+                self.assertEqual(git("rev-parse", "HEAD^"), upstream)
+                self.assertEqual(git("log", "-1", "--format=%s"), "local")
+
+    def test_github_urls(self):
+        for url in ("git@GitHub.com:Team/Project", "ssh://git@github.com:22/Team/Project",
+                    "https://github.com:443/Team/Project.git/", "https://GitHub.com/Team/Project/",
+                    "ssh://git@ssh.github.com:443/Team/Project.git"):
+            with self.subTest(url=url):
+                self.assertEqual(bridge.github_repo(url), "Team/Project.git")
 
     def test_exact_remote_ref(self):
         ref = "refs/heads/main"
