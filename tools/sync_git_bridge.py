@@ -5,7 +5,7 @@ from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
 DEST = TOOLS.parent / "skills" / "ac_git-bridge" / "scripts"
-FILES = ("GitBridge/git_bridge.py", "GitBridge/setup.py", "MyNet/mynet.py")
+FILES = ("GitBridge/git_bridge.py", "GitBridge/lfs_objects.py", "GitBridge/setup.py", "MyNet/mynet.py")
 
 
 def main():
